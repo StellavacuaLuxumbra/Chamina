@@ -21,6 +21,7 @@ static void gen_usage() {
         "          --outro-at --outro-text --outro-subtitle --outro-wish --outro-out\n"
         "  stage:  --bg-look --bg-cut --bg-fade --fx --fx-flash --fx-punch\n"
         "          --fx-vignette --fx-chromatic --fx-sat --bloom --fps --palette\n"
+        "          --ssaa 2 (2x supersampled render, baked into the scene)\n"
         "  field layout (--layout field): --roll-power --force-whip\n"
         "          --energy-file (per-line 0..1 audio energy, js/audio-env.mjs output)\n"
         "  -h, --help\n",
@@ -99,6 +100,7 @@ static void parse_gen_args(int argc, char** argv, GenArgs& o) {
         else if (a == "--energy-file") o.energy_file = next(i);
         else if (a == "--force-whip") o.force_whip.push_back(next(i));
         else if (a == "--fps") { n = optn(parse_num(next(i))); o.fps = n; }
+        else if (a == "--ssaa") { n = optn(parse_num(next(i))); o.ssaa = n; }
         else if (a == "--title") o.title = next(i);
         else if (a == "--subtitle") o.subtitle = next(i);
         else if (a == "--title-in") { n = optn(parse_num(next(i))); o.title_in = n; }
@@ -409,6 +411,9 @@ static int gen_main(int argc, char** argv) {
         scene["duration"] = duration;
         // Sample the same timeline more sparsely; written only when asked for.
         if (opt_finite(a.fps) && a.fps.v > 0) scene["fps"] = a.fps.v;
+        // 2× supersampling bakes into the scene so every consumer (CLI, GUI,
+        // embedder) renders the same quality level.
+        if (opt_finite(a.ssaa) && a.ssaa.v > 1) scene["ssaa"] = (int)a.ssaa.v;
         {
             bool wd = tpl.contains("work_dir") && js_truthy(tpl["work_dir"]);
             scene["work_dir"] = wd ? tpl["work_dir"] : ojson("target/chamina");

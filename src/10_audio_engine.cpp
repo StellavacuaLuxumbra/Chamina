@@ -56,8 +56,8 @@ static vector<float> decode_audio(const string& input, unsigned rate) {
                   L"\" -f f32le -acodec pcm_f32le -ac 1 -ar " + to_wstring(rate) +
                   L" pipe:1";
     PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr,
-                             nullptr, &si, &pi);
+    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     if (nul) CloseHandle(nul);
     if (err_dup) CloseHandle(err_dup);
     CloseHandle(wr);  // our copy must go or ReadFile never sees EOF
@@ -298,8 +298,8 @@ struct VideoPipe {
                       L"-crf 18 -pix_fmt yuv420p -vf scale=trunc(iw/2)*2:trunc(ih/2)*2 "
                       L"-movflags +faststart \"" + utf8_wide(out) + L"\"";
         PROCESS_INFORMATION pi{};
-        BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr,
-                                 nullptr, &si, &pi);
+        BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                                 CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
         if (nul) CloseHandle(nul);
         if (err_dup) CloseHandle(err_dup);
         CloseHandle(rd);
@@ -403,7 +403,8 @@ struct Engine {
     json meta;   // root settings (texts erased) — what finish() reads
     World world;
     FontEngine fe;
-    int w = 0, h = 0;
+    int w = 0, h = 0;      // authored output size (what the caller sees)
+    int ssaa = 1;          // internal supersample factor (1 or 2)
     unsigned fps = 0, total = 0;
 };
 
@@ -538,7 +539,24 @@ Engine* engine_create(const char* scene_json, const char* audio_env_json,
         if (!meta.contains("camera"))
             meta["camera"] = json{{"fov", 0.8726646f}, {"near", 0.01f}, {"far", 500.0f}};
 
+        // 2× supersampling: the whole raster + post chain runs at double the
+        // authored resolution and the output paths box-downsample back — true
+        // geometry AA for stills and short quality-critical clips. Only 2× is
+        // accepted (4× would re-quadruple the persistent frame buffers, which
+        // at 2× 1080p already weigh ~400 MB total).
+        int auth_w = meta.at("width").get<int>();
+        int auth_h = meta.at("height").get<int>();
+        int ssaa = 1;
+        if (meta.contains("ssaa") && meta["ssaa"].is_number() &&
+            (int)meta["ssaa"].get<float>() == 2)
+            ssaa = 2;
+        if (ssaa > 1) {
+            meta["width"] = auth_w * ssaa;
+            meta["height"] = auth_h * ssaa;
+        }
+
         Engine* e = new Engine(scene, meta);
+        e->ssaa = ssaa;
 
         TRACE = getenv("CPP_TRACE") != nullptr;
         if (audio_env_json && *audio_env_json) {
@@ -717,8 +735,8 @@ Engine* engine_create(const char* scene_json, const char* audio_env_json,
             }
         }
 
-        e->w = meta.at("width").get<int>();
-        e->h = meta.at("height").get<int>();
+        e->w = auth_w;
+        e->h = auth_h;
         e->fps = meta.at("fps").get<unsigned>();
         e->total = meta.at("total_frames").get<unsigned>();
         if (err && err_cap > 0) err[0] = '\0';
@@ -757,7 +775,13 @@ void engine_render_rgb(Engine* e, float t, unsigned char* rgb) {
     try {
         static vector<uint8_t> buf;  // reused across frames (capacity retained)
         engine_render_frame(e, t, buf);
-        if (n && buf.size() >= n) memcpy(rgb, buf.data(), n);
+        if (e->ssaa > 1) {
+            static vector<uint8_t> shrunk;
+            ssaa_shrink(buf, e->w * e->ssaa, e->h * e->ssaa, e->w, e->h, shrunk);
+            if (n && shrunk.size() >= n) memcpy(rgb, shrunk.data(), n);
+        } else if (n && buf.size() >= n) {
+            memcpy(rgb, buf.data(), n);
+        }
     } catch (const exception& ex) {
         fprintf(stderr, "error: %s\n", ex.what());
         if (n) memset(rgb, 0, n);
@@ -773,6 +797,11 @@ int engine_still_png(Engine* e, float t, const char* png_path) {
     try {
         static vector<uint8_t> rgb;
         engine_render_frame(e, t, rgb);
+        if (e->ssaa > 1) {
+            static vector<uint8_t> shrunk;
+            ssaa_shrink(rgb, e->w * e->ssaa, e->h * e->ssaa, e->w, e->h, shrunk);
+            rgb.swap(shrunk);
+        }
         // stbi_write_png opens through the ANSI codepage and fails on Chinese
         // paths; rasterize to memory and write through a wide path instead.
         vector<uint8_t> png_bytes;
@@ -808,6 +837,11 @@ int engine_still_png(Engine* e, float t, const char* png_path) {
 }
 
 int engine_encode_video(Engine* e, unsigned from, unsigned frames, const char* out_path) {
+    return engine_encode_video_cb(e, from, frames, out_path, nullptr, nullptr, nullptr);
+}
+
+int engine_encode_video_cb(Engine* e, unsigned from, unsigned frames, const char* out_path,
+                           void* user, EncodeProgressFn progress, volatile int* cancel) {
     if (!e) return 1;
     string out = out_path && *out_path ? out_path : "cpp_out.mp4";
     try {
@@ -853,12 +887,26 @@ int engine_encode_video(Engine* e, unsigned from, unsigned frames, const char* o
             finish(fr, e->meta, flash, rgb);
             prof_render += chrono::duration<double>(tf - tr).count();
             prof_finish += chrono::duration<double>(chrono::steady_clock::now() - tf).count();
-            if (!vpipe.write(rgb.data(), rgb.size())) {
+            const uint8_t* frame_data = rgb.data();
+            size_t frame_size = rgb.size();
+            if (e->ssaa > 1) {
+                static vector<uint8_t> shrunk;
+                ssaa_shrink(rgb, e->w * e->ssaa, e->h * e->ssaa, e->w, e->h, shrunk);
+                frame_data = shrunk.data();
+                frame_size = shrunk.size();
+            }
+            if (!vpipe.write(frame_data, frame_size)) {
                 // A dead ffmpeg turns the pipe into a silent sink — surface it
                 // instead of "done"-ing over a missing file.
                 fprintf(stderr, "[cpp] ERROR: ffmpeg pipe broke at frame %u\n", i + 1);
                 vpipe.finish();
                 return 1;
+            }
+            if (progress) progress(user, i + 1, count);
+            if (cancel && *cancel) {
+                vpipe.finish();
+                fprintf(stderr, "[cpp] aborted at frame %u\n", i + 1);
+                return 2;
             }
             if ((i + 1) % 60 == 0 || i + 1 == count) {
                 double el = chrono::duration<double>(chrono::steady_clock::now() - t0).count();

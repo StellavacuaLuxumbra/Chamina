@@ -681,6 +681,11 @@ struct World {
     // capacity across frames instead of being re-allocated per frame.
     void render_frame_into(float t, Frame& f) const {
         int w = meta.at("width").get<int>(), h = meta.at("height").get<int>();
+        // Pixel-space sprites (dust, spectrum rings, sparks) size themselves
+        // in pixels; under "ssaa": 2 the frame is 2× so scale them up to keep
+        // their on-screen size — then the box downsample supersamples their
+        // edges instead of leaving half-size aliased dots.
+        const float px_scale = meta.value("ssaa", 0) == 2 ? 2.0f : 1.0f;
         float fov = meta.at("camera").at("fov").get<float>();
         float aspect = (float)w / h;
         float near_z = meta.at("camera").value("near", 0.01f);
@@ -818,7 +823,8 @@ struct World {
             Vec3 v = c - cam.eye;
             float zc = v.dot(cam.fwd);
             if (zc <= cam.near_z) continue;
-            float size = min(cloud_extra[i][2] * (260.0f / max(zc, 0.001f)), 46.0f);
+            float size = min(cloud_extra[i][2] * (260.0f * px_scale / max(zc, 0.001f)),
+                             46.0f * px_scale);
             float tw = 0.45f + 0.55f * sinf(t * 2.1f + cloud_extra[i][0]);
             tw *= smoothstep_s((zc - 2) / 5);
             f.disc(cam, c, size, pcol, tw * popacity);
@@ -845,7 +851,8 @@ struct World {
                     Vec3 v = pw - cam.eye;
                     float zc = v.dot(cam.fwd);
                     if (zc <= cam.near_z) continue;
-                    float size_px = min(size * (260.0f / max(zc, 0.001f)), 44.0f);
+                    float size_px = min(size * (260.0f * px_scale / max(zc, 0.001f)),
+                                        44.0f * px_scale);
                     float glow = 0.16f + 0.84f * lit * (0.72f + 0.28f * shim);
                     glow *= smoothstep_s((zc - 2) / 5) * fade;
                     float hue = fmodf(rs.band[i] / 64 + t * rs.hue_speed, 1.0f);
@@ -894,7 +901,8 @@ struct World {
                 Vec3 v = c - cam.eye;
                 float zc = v.dot(cam.fwd);
                 if (zc <= cam.near_z) continue;
-                float size_px = min(sp.s2 * (0.45f + 0.55f * e) * (240.0f / max(zc, 0.001f)), 26.0f);
+                float size_px = min(sp.s2 * (0.45f + 0.55f * e) * (240.0f * px_scale / max(zc, 0.001f)),
+                                    26.0f * px_scale);
                 f.disc(cam, c, size_px, sp.color, e * e * 0.9f);
             }
         }

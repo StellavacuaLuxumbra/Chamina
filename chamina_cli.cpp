@@ -42,6 +42,7 @@ int main(int argc, char** argv) {
     string input, audio_env_path, out = "cpp_out.mp4", png;
     float still = -1;
     unsigned from = 0, frames = 0;
+    int ssaa = 0;
     // One guard around flag parsing and the whole renderer: malformed scenes
     // or flags must surface a clean error (exit 1), never an uncaught
     // exception (which Windows reports as 0xC0000409-style crash codes).
@@ -55,6 +56,7 @@ int main(int argc, char** argv) {
             else if (a == "--png") png = next();
             else if (a == "--from") from = stoul(next());
             else if (a == "--frames") frames = stoul(next());
+            else if (a == "--ssaa") ssaa = atoi(next().c_str());
             else if (!a.empty() && a[0] != '-') input = a;
         }
     } catch (const exception& e) {
@@ -66,9 +68,13 @@ int main(int argc, char** argv) {
     }
     if (input.empty()) {
         fprintf(stderr, "usage: chamina-cpp <scene.json> [--audio-env f] -o out.mp4 "
-                        "[--from n] [--frames n] [--still t --png f]\n"
+                        "[--from n] [--frames n] [--still t --png f] [--ssaa 2]\n"
                         "       chamina-cpp gen <song.lrc> -o scene.json [--help]\n"
                         "       chamina-cpp audio <audio-file> -o audio_env.json\n");
+        return 1;
+    }
+    if (ssaa != 0 && ssaa != 2) {
+        fprintf(stderr, "error: --ssaa only supports 2 (2x supersampling)\n");
         return 1;
     }
     if (still >= 0 && png.empty()) {
@@ -87,6 +93,12 @@ int main(int argc, char** argv) {
         !chamina::read_file(audio_env_path.c_str(), env_str)) {
         fprintf(stderr, "error: cannot read %s\n", audio_env_path.c_str());
         return 1;
+    }
+    // --ssaa 2: bake the supersample factor into the scene the engine sees.
+    if (ssaa == 2) {
+        json j = json::parse(scene_str);
+        j["ssaa"] = 2;
+        scene_str = j.dump();
     }
 
     char err[512];

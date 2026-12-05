@@ -5,7 +5,7 @@
   "duration": 7,
   "background": "#041826",
   "hdr": true,
-  "fxaa": false,
+  "fxaa": true,
   "work_dir": "target/chamina",
   "font_fallback": [
     "C:\\Windows\\Fonts\\msyh.ttc",

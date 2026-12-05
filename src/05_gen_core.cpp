@@ -205,6 +205,7 @@ struct GenArgs {
     string energy_file;
     vector<string> force_whip;
     OptNum fps = OPT_NULL;
+    OptNum ssaa = OPT_NULL;  // 2 = 2× supersampled render (baked into the scene)
     string title, subtitle;
     OptNum title_in = optn(1.2), title_out = OPT_NULL, title_size = optn(3);
     bool help = false;

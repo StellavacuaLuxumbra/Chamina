@@ -77,6 +77,17 @@ int engine_still_png(Engine*, float t, const char* png_path);
 int engine_encode_video(Engine*, unsigned from, unsigned frames,
                         const char* out_path);
 
+// Same encode, GUI-friendly: `progress` fires after every frame with the
+// 1-based frame index and the total count (may be called from the worker
+// thread — callers must marshal to their UI themselves). `cancel` is
+// polled each frame; when set the pipe is torn down and 2 is returned
+// (output file is left partial). Returns 0 on success, 1 on error, 2 on
+// user cancel. progress/cancel may be null.
+typedef void (*EncodeProgressFn)(void* user, unsigned frame, unsigned count);
+int engine_encode_video_cb(Engine*, unsigned from, unsigned frames,
+                           const char* out_path, void* user,
+                           EncodeProgressFn progress, volatile int* cancel);
+
 int engine_width(const Engine*);
 int engine_height(const Engine*);
 unsigned engine_fps(const Engine*);

@@ -77,6 +77,17 @@ int engine_still_png(Engine*, float t, const char* png_path);
 int engine_encode_video(Engine*, unsigned from, unsigned frames,
                         const char* out_path);
 
+// Same encode, GUI-friendly: `progress` fires after every frame with the
+// 1-based frame index and the total count (may be called from the worker
+// thread — callers must marshal to their UI themselves). `cancel` is
+// polled each frame; when set the pipe is torn down and 2 is returned
+// (output file is left partial). Returns 0 on success, 1 on error, 2 on
+// user cancel. progress/cancel may be null.
+typedef void (*EncodeProgressFn)(void* user, unsigned frame, unsigned count);
+int engine_encode_video_cb(Engine*, unsigned from, unsigned frames,
+                           const char* out_path, void* user,
+                           EncodeProgressFn progress, volatile int* cancel);
+
 int engine_width(const Engine*);
 int engine_height(const Engine*);
 unsigned engine_fps(const Engine*);
@@ -1545,6 +1556,11 @@ struct World {
     // capacity across frames instead of being re-allocated per frame.
     void render_frame_into(float t, Frame& f) const {
         int w = meta.at("width").get<int>(), h = meta.at("height").get<int>();
+        // Pixel-space sprites (dust, spectrum rings, sparks) size themselves
+        // in pixels; under "ssaa": 2 the frame is 2× so scale them up to keep
+        // their on-screen size — then the box downsample supersamples their
+        // edges instead of leaving half-size aliased dots.
+        const float px_scale = meta.value("ssaa", 0) == 2 ? 2.0f : 1.0f;
         float fov = meta.at("camera").at("fov").get<float>();
         float aspect = (float)w / h;
         float near_z = meta.at("camera").value("near", 0.01f);
@@ -1682,7 +1698,8 @@ struct World {
             Vec3 v = c - cam.eye;
             float zc = v.dot(cam.fwd);
             if (zc <= cam.near_z) continue;
-            float size = min(cloud_extra[i][2] * (260.0f / max(zc, 0.001f)), 46.0f);
+            float size = min(cloud_extra[i][2] * (260.0f * px_scale / max(zc, 0.001f)),
+                             46.0f * px_scale);
             float tw = 0.45f + 0.55f * sinf(t * 2.1f + cloud_extra[i][0]);
             tw *= smoothstep_s((zc - 2) / 5);
             f.disc(cam, c, size, pcol, tw * popacity);
@@ -1709,7 +1726,8 @@ struct World {
                     Vec3 v = pw - cam.eye;
                     float zc = v.dot(cam.fwd);
                     if (zc <= cam.near_z) continue;
-                    float size_px = min(size * (260.0f / max(zc, 0.001f)), 44.0f);
+                    float size_px = min(size * (260.0f * px_scale / max(zc, 0.001f)),
+                                        44.0f * px_scale);
                     float glow = 0.16f + 0.84f * lit * (0.72f + 0.28f * shim);
                     glow *= smoothstep_s((zc - 2) / 5) * fade;
                     float hue = fmodf(rs.band[i] / 64 + t * rs.hue_speed, 1.0f);
@@ -1758,7 +1776,8 @@ struct World {
                 Vec3 v = c - cam.eye;
                 float zc = v.dot(cam.fwd);
                 if (zc <= cam.near_z) continue;
-                float size_px = min(sp.s2 * (0.45f + 0.55f * e) * (240.0f / max(zc, 0.001f)), 26.0f);
+                float size_px = min(sp.s2 * (0.45f + 0.55f * e) * (240.0f * px_scale / max(zc, 0.001f)),
+                                    26.0f * px_scale);
                 f.disc(cam, c, size_px, sp.color, e * e * 0.9f);
             }
         }
@@ -2472,6 +2491,224 @@ static void grade_into(const Img& src, int w, int h, float chromatic, float vign
     fn(src.data()[0].data(), w, h, 0, h, chromatic, vignette, saturation, flash, out.data()[0].data());
 #endif
 }
+
+// ---------------------------------------------------------------------------
+// FXAA (port of three.js FXAAShader — NVIDIA FXAA via Jasper Flick / Dave
+// Hoskins). Runs on the final LDR sRGB image, after grade: smooth-gradient
+// pixels pass a cheap 9-tap contrast test and copy through; only real edges
+// pay for the 2×6-step bilinear edge walk. Luma weights and thresholds match
+// the shader exactly; sampling is bilinear + clamp-to-edge (three.js
+// ClampToEdgeWrapping).
+// ---------------------------------------------------------------------------
+
+static inline float fxaa_luma(const array<float, 3>& c) {
+    return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2];
+}
+
+static inline float fxaa_luma_at(const Img& src, int w, int h, int x, int y) {
+    x = clamp(x, 0, w - 1);
+    y = clamp(y, 0, h - 1);
+    return fxaa_luma(src[(size_t)y * w + x]);
+}
+
+static inline array<float, 3> fxaa_sample(const Img& src, int w, int h, float x, float y) {
+    float cx = clamp(x, 0.0f, (float)w - 1.0f);
+    float cy = clamp(y, 0.0f, (float)h - 1.0f);
+    int x0 = (int)floorf(cx), y0 = (int)floorf(cy);
+    float tx = cx - x0, ty = cy - y0;
+    int x1 = min(x0 + 1, w - 1), y1 = min(y0 + 1, h - 1);
+    auto& a = src[(size_t)y0 * w + x0];
+    auto& b = src[(size_t)y0 * w + x1];
+    auto& c = src[(size_t)y1 * w + x0];
+    auto& d = src[(size_t)y1 * w + x1];
+    array<float, 3> o;
+    for (int k = 0; k < 3; k++) {
+        float top = a[k] + (b[k] - a[k]) * tx;
+        float bot = c[k] + (d[k] - c[k]) * tx;
+        o[k] = top + (bot - top) * ty;
+    }
+    return o;
+}
+
+static inline float fxaa_luma_bilinear(const Img& src, int w, int h, float x, float y) {
+    return fxaa_luma(fxaa_sample(src, w, h, x, y));
+}
+
+// One FXAA pixel: neighbourhood luma, subpixel blend, edge blend. Returns the
+// resolved colour. `center` is a plain copy-out path for skipped pixels.
+static inline array<float, 3> fxaa_px(const Img& src, int w, int h, int x, int y) {
+    const array<float, 3>& rgb_m = src[(size_t)y * w + x];
+    float lm = fxaa_luma(rgb_m);
+    float ln = fxaa_luma_at(src, w, h, x, y - 1);      // up
+    float ls = fxaa_luma_at(src, w, h, x, y + 1);      // down
+    float le = fxaa_luma_at(src, w, h, x + 1, y);      // right
+    float lw = fxaa_luma_at(src, w, h, x - 1, y);      // left
+    float lne = fxaa_luma_at(src, w, h, x + 1, y - 1);
+    float lnw = fxaa_luma_at(src, w, h, x - 1, y - 1);
+    float lse = fxaa_luma_at(src, w, h, x + 1, y + 1);
+    float lsw = fxaa_luma_at(src, w, h, x - 1, y + 1);
+
+    float highest = max(max(max(max(ln, le), ls), lw), lm);
+    float lowest = min(min(min(min(ln, le), ls), lw), lm);
+    float contrast = highest - lowest;
+
+    // ShouldSkipPixel
+    float threshold = max(0.0312f, 0.063f * highest);
+    if (contrast < threshold) return rgb_m;
+
+    // DeterminePixelBlendFactor (SubpixelBlending = 1.0)
+    float f = 2.0f * (ln + le + ls + lw);
+    f += lne + lnw + lse + lsw;
+    f *= 1.0f / 12.0f;
+    f = fabsf(f - lm);
+    f = clamp(f / contrast, 0.0f, 1.0f);
+    float pixel_blend = smoothstep_s(f);
+    pixel_blend *= pixel_blend;
+
+    // DetermineEdge: pick the dominant edge orientation and its positive side.
+    float horizontal =
+        fabsf(ln + ls - 2.0f * lm) * 2.0f + fabsf(lne + lse - 2.0f * le) +
+        fabsf(lnw + lsw - 2.0f * lw);
+    float vertical =
+        fabsf(le + lw - 2.0f * lm) * 2.0f + fabsf(lne + lnw - 2.0f * ln) +
+        fabsf(lse + lsw - 2.0f * ls);
+    bool is_horizontal = horizontal >= vertical;
+
+    float pl = is_horizontal ? ln : le; // positive neighbour luma
+    float nl = is_horizontal ? ls : lw; // negative neighbour luma
+    float pg = fabsf(pl - lm);
+    float ng = fabsf(nl - lm);
+
+    float pixel_step = 1.0f; // in texels along the perpendicular axis
+    float opposite_lum, gradient;
+    if (pg < ng) {
+        pixel_step = -pixel_step;
+        opposite_lum = nl;
+        gradient = ng;
+    } else {
+        opposite_lum = pl;
+        gradient = pg;
+    }
+
+    // DetermineEdgeBlendFactor: walk both directions along the edge from the
+    // boundary between this pixel and its opposite neighbour.
+    float ex = (float)x, ey = (float)y;
+    if (is_horizontal)
+        ey += pixel_step * 0.5f;
+    else
+        ex += pixel_step * 0.5f;
+    float edge_lum = (lm + opposite_lum) * 0.5f;
+    float grad_thresh = gradient * 0.25f;
+
+    static const float ksteps[6] = {1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 4.0f};
+    float px = ex, py = ey;
+    float p_delta = 0, n_delta = 0;
+    bool p_at_end, n_at_end;
+    {
+        if (is_horizontal)
+            px += ksteps[0];
+        else
+            py += ksteps[0];
+        p_delta = fxaa_luma_bilinear(src, w, h, px, py) - edge_lum;
+        p_at_end = fabsf(p_delta) >= grad_thresh;
+        for (int i = 1; i < 6 && !p_at_end; i++) {
+            if (is_horizontal)
+                px += ksteps[i];
+            else
+                py += ksteps[i];
+            p_delta = fxaa_luma_bilinear(src, w, h, px, py) - edge_lum;
+            p_at_end = fabsf(p_delta) >= grad_thresh;
+        }
+        if (!p_at_end) {
+            if (is_horizontal)
+                px += 8.0f;
+            else
+                py += 8.0f;
+        }
+    }
+    {
+        float nx = ex, ny = ey;
+        if (is_horizontal)
+            nx -= ksteps[0];
+        else
+            ny -= ksteps[0];
+        n_delta = fxaa_luma_bilinear(src, w, h, nx, ny) - edge_lum;
+        n_at_end = fabsf(n_delta) >= grad_thresh;
+        for (int i = 1; i < 6 && !n_at_end; i++) {
+            if (is_horizontal)
+                nx -= ksteps[i];
+            else
+                ny -= ksteps[i];
+            n_delta = fxaa_luma_bilinear(src, w, h, nx, ny) - edge_lum;
+            n_at_end = fabsf(n_delta) >= grad_thresh;
+        }
+        if (!n_at_end) {
+            if (is_horizontal)
+                nx -= 8.0f;
+            else
+                ny -= 8.0f;
+        }
+        float p_dist = is_horizontal ? (px - (float)x) : (py - (float)y);
+        float n_dist = is_horizontal ? ((float)x - nx) : ((float)y - ny);
+        float shortest;
+        bool delta_sign;
+        if (p_dist <= n_dist) {
+            shortest = p_dist;
+            delta_sign = p_delta >= 0.0f;
+        } else {
+            shortest = n_dist;
+            delta_sign = n_delta >= 0.0f;
+        }
+        if (delta_sign == (lm - edge_lum >= 0.0f)) return rgb_m;
+        float edge_blend = 0.5f - shortest / (p_dist + n_dist);
+
+        float final_blend = max(pixel_blend, edge_blend);
+        float fx = (float)x, fy = (float)y;
+        if (is_horizontal)
+            fy += pixel_step * final_blend;
+        else
+            fx += pixel_step * final_blend;
+        return fxaa_sample(src, w, h, fx, fy);
+    }
+}
+
+static void fxaa_into(const Img& src, int w, int h, Img& out) {
+    if ((size_t)w * h > out.size()) out.resize((size_t)w * h);
+    if (w <= 0 || h <= 0) return;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) out[(size_t)y * w + x] = fxaa_px(src, w, h, x, y);
+}
+
+// Box-downsample the ssaa× post image back to the authored size. Averaging
+// happens in sRGB space: for a 2× box the error is below the 8-bit output
+// quantisation step, and it is what standard tools do.
+static void ssaa_shrink(const vector<uint8_t>& big, int rw, int rh, int w, int h,
+                        vector<uint8_t>& out) {
+    out.resize((size_t)w * h * 3);
+    if (big.size() < (size_t)rw * rh * 3) return;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            unsigned acc[3] = {0, 0, 0};
+            for (int dy = 0; dy < 2; dy++)
+                for (int dx = 0; dx < 2; dx++) {
+                    size_t i = ((size_t)(y * 2 + dy) * rw + (x * 2 + dx)) * 3;
+                    acc[0] += big[i];
+                    acc[1] += big[i + 1];
+                    acc[2] += big[i + 2];
+                }
+            size_t o = ((size_t)y * w + x) * 3;
+            out[o] = (uint8_t)((acc[0] + 2) / 4);
+            out[o + 1] = (uint8_t)((acc[1] + 2) / 4);
+            out[o + 2] = (uint8_t)((acc[2] + 2) / 4);
+        }
+    }
+}
 // ---------------------------------------------------------------------------
 // skydome AVX2 kernel (placed after the grade stage: needs the dispatch
 // infrastructure above). Lane-for-lane transcription of skydome_px_scalar:
@@ -2974,6 +3211,14 @@ static void finish(Frame& f, const json& meta, float flash, vector<uint8_t>& byt
                    fx.value("saturation", 1.0f), flash, graded);
         packed_src = &graded;
     }
+    // FXAA last: it works on the display-referred sRGB image the grade (and
+    // its chromatic fringes) produced. Off by default — scenes opt in with
+    // "fxaa": true (examples/gift.json ships with it on).
+    if (meta.value("fxaa", false)) {
+        static Img fxaa_img;
+        fxaa_into(*packed_src, w, h, fxaa_img);
+        packed_src = &fxaa_img;
+    }
     bytes.resize((size_t)w * h * 3);
     const Img& src = *packed_src;
 #pragma omp parallel for schedule(static)
@@ -3198,6 +3443,7 @@ struct GenArgs {
     string energy_file;
     vector<string> force_whip;
     OptNum fps = OPT_NULL;
+    OptNum ssaa = OPT_NULL;  // 2 = 2× supersampled render (baked into the scene)
     string title, subtitle;
     OptNum title_in = optn(1.2), title_out = OPT_NULL, title_size = optn(3);
     bool help = false;
@@ -5482,6 +5728,7 @@ static void gen_usage() {
         "          --outro-at --outro-text --outro-subtitle --outro-wish --outro-out\n"
         "  stage:  --bg-look --bg-cut --bg-fade --fx --fx-flash --fx-punch\n"
         "          --fx-vignette --fx-chromatic --fx-sat --bloom --fps --palette\n"
+        "          --ssaa 2 (2x supersampled render, baked into the scene)\n"
         "  field layout (--layout field): --roll-power --force-whip\n"
         "          --energy-file (per-line 0..1 audio energy, js/audio-env.mjs output)\n"
         "  -h, --help\n",
@@ -5560,6 +5807,7 @@ static void parse_gen_args(int argc, char** argv, GenArgs& o) {
         else if (a == "--energy-file") o.energy_file = next(i);
         else if (a == "--force-whip") o.force_whip.push_back(next(i));
         else if (a == "--fps") { n = optn(parse_num(next(i))); o.fps = n; }
+        else if (a == "--ssaa") { n = optn(parse_num(next(i))); o.ssaa = n; }
         else if (a == "--title") o.title = next(i);
         else if (a == "--subtitle") o.subtitle = next(i);
         else if (a == "--title-in") { n = optn(parse_num(next(i))); o.title_in = n; }
@@ -5870,6 +6118,9 @@ static int gen_main(int argc, char** argv) {
         scene["duration"] = duration;
         // Sample the same timeline more sparsely; written only when asked for.
         if (opt_finite(a.fps) && a.fps.v > 0) scene["fps"] = a.fps.v;
+        // 2× supersampling bakes into the scene so every consumer (CLI, GUI,
+        // embedder) renders the same quality level.
+        if (opt_finite(a.ssaa) && a.ssaa.v > 1) scene["ssaa"] = (int)a.ssaa.v;
         {
             bool wd = tpl.contains("work_dir") && js_truthy(tpl["work_dir"]);
             scene["work_dir"] = wd ? tpl["work_dir"] : ojson("target/chamina");
@@ -6034,8 +6285,8 @@ static vector<float> decode_audio(const string& input, unsigned rate) {
                   L"\" -f f32le -acodec pcm_f32le -ac 1 -ar " + to_wstring(rate) +
                   L" pipe:1";
     PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr,
-                             nullptr, &si, &pi);
+    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
     if (nul) CloseHandle(nul);
     if (err_dup) CloseHandle(err_dup);
     CloseHandle(wr);  // our copy must go or ReadFile never sees EOF
@@ -6276,8 +6527,8 @@ struct VideoPipe {
                       L"-crf 18 -pix_fmt yuv420p -vf scale=trunc(iw/2)*2:trunc(ih/2)*2 "
                       L"-movflags +faststart \"" + utf8_wide(out) + L"\"";
         PROCESS_INFORMATION pi{};
-        BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr,
-                                 nullptr, &si, &pi);
+        BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                                 CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
         if (nul) CloseHandle(nul);
         if (err_dup) CloseHandle(err_dup);
         CloseHandle(rd);
@@ -6381,7 +6632,8 @@ struct Engine {
     json meta;   // root settings (texts erased) — what finish() reads
     World world;
     FontEngine fe;
-    int w = 0, h = 0;
+    int w = 0, h = 0;      // authored output size (what the caller sees)
+    int ssaa = 1;          // internal supersample factor (1 or 2)
     unsigned fps = 0, total = 0;
 };
 
@@ -6516,7 +6768,24 @@ Engine* engine_create(const char* scene_json, const char* audio_env_json,
         if (!meta.contains("camera"))
             meta["camera"] = json{{"fov", 0.8726646f}, {"near", 0.01f}, {"far", 500.0f}};
 
+        // 2× supersampling: the whole raster + post chain runs at double the
+        // authored resolution and the output paths box-downsample back — true
+        // geometry AA for stills and short quality-critical clips. Only 2× is
+        // accepted (4× would re-quadruple the persistent frame buffers, which
+        // at 2× 1080p already weigh ~400 MB total).
+        int auth_w = meta.at("width").get<int>();
+        int auth_h = meta.at("height").get<int>();
+        int ssaa = 1;
+        if (meta.contains("ssaa") && meta["ssaa"].is_number() &&
+            (int)meta["ssaa"].get<float>() == 2)
+            ssaa = 2;
+        if (ssaa > 1) {
+            meta["width"] = auth_w * ssaa;
+            meta["height"] = auth_h * ssaa;
+        }
+
         Engine* e = new Engine(scene, meta);
+        e->ssaa = ssaa;
 
         TRACE = getenv("CPP_TRACE") != nullptr;
         if (audio_env_json && *audio_env_json) {
@@ -6695,8 +6964,8 @@ Engine* engine_create(const char* scene_json, const char* audio_env_json,
             }
         }
 
-        e->w = meta.at("width").get<int>();
-        e->h = meta.at("height").get<int>();
+        e->w = auth_w;
+        e->h = auth_h;
         e->fps = meta.at("fps").get<unsigned>();
         e->total = meta.at("total_frames").get<unsigned>();
         if (err && err_cap > 0) err[0] = '\0';
@@ -6735,7 +7004,13 @@ void engine_render_rgb(Engine* e, float t, unsigned char* rgb) {
     try {
         static vector<uint8_t> buf;  // reused across frames (capacity retained)
         engine_render_frame(e, t, buf);
-        if (n && buf.size() >= n) memcpy(rgb, buf.data(), n);
+        if (e->ssaa > 1) {
+            static vector<uint8_t> shrunk;
+            ssaa_shrink(buf, e->w * e->ssaa, e->h * e->ssaa, e->w, e->h, shrunk);
+            if (n && shrunk.size() >= n) memcpy(rgb, shrunk.data(), n);
+        } else if (n && buf.size() >= n) {
+            memcpy(rgb, buf.data(), n);
+        }
     } catch (const exception& ex) {
         fprintf(stderr, "error: %s\n", ex.what());
         if (n) memset(rgb, 0, n);
@@ -6751,6 +7026,11 @@ int engine_still_png(Engine* e, float t, const char* png_path) {
     try {
         static vector<uint8_t> rgb;
         engine_render_frame(e, t, rgb);
+        if (e->ssaa > 1) {
+            static vector<uint8_t> shrunk;
+            ssaa_shrink(rgb, e->w * e->ssaa, e->h * e->ssaa, e->w, e->h, shrunk);
+            rgb.swap(shrunk);
+        }
         // stbi_write_png opens through the ANSI codepage and fails on Chinese
         // paths; rasterize to memory and write through a wide path instead.
         vector<uint8_t> png_bytes;
@@ -6786,6 +7066,11 @@ int engine_still_png(Engine* e, float t, const char* png_path) {
 }
 
 int engine_encode_video(Engine* e, unsigned from, unsigned frames, const char* out_path) {
+    return engine_encode_video_cb(e, from, frames, out_path, nullptr, nullptr, nullptr);
+}
+
+int engine_encode_video_cb(Engine* e, unsigned from, unsigned frames, const char* out_path,
+                           void* user, EncodeProgressFn progress, volatile int* cancel) {
     if (!e) return 1;
     string out = out_path && *out_path ? out_path : "cpp_out.mp4";
     try {
@@ -6831,12 +7116,26 @@ int engine_encode_video(Engine* e, unsigned from, unsigned frames, const char* o
             finish(fr, e->meta, flash, rgb);
             prof_render += chrono::duration<double>(tf - tr).count();
             prof_finish += chrono::duration<double>(chrono::steady_clock::now() - tf).count();
-            if (!vpipe.write(rgb.data(), rgb.size())) {
+            const uint8_t* frame_data = rgb.data();
+            size_t frame_size = rgb.size();
+            if (e->ssaa > 1) {
+                static vector<uint8_t> shrunk;
+                ssaa_shrink(rgb, e->w * e->ssaa, e->h * e->ssaa, e->w, e->h, shrunk);
+                frame_data = shrunk.data();
+                frame_size = shrunk.size();
+            }
+            if (!vpipe.write(frame_data, frame_size)) {
                 // A dead ffmpeg turns the pipe into a silent sink — surface it
                 // instead of "done"-ing over a missing file.
                 fprintf(stderr, "[cpp] ERROR: ffmpeg pipe broke at frame %u\n", i + 1);
                 vpipe.finish();
                 return 1;
+            }
+            if (progress) progress(user, i + 1, count);
+            if (cancel && *cancel) {
+                vpipe.finish();
+                fprintf(stderr, "[cpp] aborted at frame %u\n", i + 1);
+                return 2;
             }
             if ((i + 1) % 60 == 0 || i + 1 == count) {
                 double el = chrono::duration<double>(chrono::steady_clock::now() - t0).count();

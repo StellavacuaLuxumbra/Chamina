@@ -12,7 +12,9 @@ cd /d "%~dp0."
 
 rem Prefer the known-good MinGW-w64 on this machine; fall back to PATH g++.
 if "%GXX%"=="" (
-  if exist D:\mingw64\bin\g++.exe (set GXX=D:\mingw64\bin\g++.exe) else (set GXX=g++)
+  if exist D:\mingw64\bin\g++.exe (set GXX=D:\mingw64\bin\g++.exe) else (
+    if exist C:\winlibs\bin\g++.exe (set GXX=C:\winlibs\bin\g++.exe) else (set GXX=g++)
+  )
 )
 
 if not exist dist mkdir dist

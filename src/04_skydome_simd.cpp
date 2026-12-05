@@ -500,6 +500,14 @@ static void finish(Frame& f, const json& meta, float flash, vector<uint8_t>& byt
                    fx.value("saturation", 1.0f), flash, graded);
         packed_src = &graded;
     }
+    // FXAA last: it works on the display-referred sRGB image the grade (and
+    // its chromatic fringes) produced. Off by default — scenes opt in with
+    // "fxaa": true (examples/gift.json ships with it on).
+    if (meta.value("fxaa", false)) {
+        static Img fxaa_img;
+        fxaa_into(*packed_src, w, h, fxaa_img);
+        packed_src = &fxaa_img;
+    }
     bytes.resize((size_t)w * h * 3);
     const Img& src = *packed_src;
 #pragma omp parallel for schedule(static)

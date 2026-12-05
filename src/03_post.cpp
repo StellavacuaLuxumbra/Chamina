@@ -642,3 +642,221 @@ static void grade_into(const Img& src, int w, int h, float chromatic, float vign
     fn(src.data()[0].data(), w, h, 0, h, chromatic, vignette, saturation, flash, out.data()[0].data());
 #endif
 }
+
+// ---------------------------------------------------------------------------
+// FXAA (port of three.js FXAAShader — NVIDIA FXAA via Jasper Flick / Dave
+// Hoskins). Runs on the final LDR sRGB image, after grade: smooth-gradient
+// pixels pass a cheap 9-tap contrast test and copy through; only real edges
+// pay for the 2×6-step bilinear edge walk. Luma weights and thresholds match
+// the shader exactly; sampling is bilinear + clamp-to-edge (three.js
+// ClampToEdgeWrapping).
+// ---------------------------------------------------------------------------
+
+static inline float fxaa_luma(const array<float, 3>& c) {
+    return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2];
+}
+
+static inline float fxaa_luma_at(const Img& src, int w, int h, int x, int y) {
+    x = clamp(x, 0, w - 1);
+    y = clamp(y, 0, h - 1);
+    return fxaa_luma(src[(size_t)y * w + x]);
+}
+
+static inline array<float, 3> fxaa_sample(const Img& src, int w, int h, float x, float y) {
+    float cx = clamp(x, 0.0f, (float)w - 1.0f);
+    float cy = clamp(y, 0.0f, (float)h - 1.0f);
+    int x0 = (int)floorf(cx), y0 = (int)floorf(cy);
+    float tx = cx - x0, ty = cy - y0;
+    int x1 = min(x0 + 1, w - 1), y1 = min(y0 + 1, h - 1);
+    auto& a = src[(size_t)y0 * w + x0];
+    auto& b = src[(size_t)y0 * w + x1];
+    auto& c = src[(size_t)y1 * w + x0];
+    auto& d = src[(size_t)y1 * w + x1];
+    array<float, 3> o;
+    for (int k = 0; k < 3; k++) {
+        float top = a[k] + (b[k] - a[k]) * tx;
+        float bot = c[k] + (d[k] - c[k]) * tx;
+        o[k] = top + (bot - top) * ty;
+    }
+    return o;
+}
+
+static inline float fxaa_luma_bilinear(const Img& src, int w, int h, float x, float y) {
+    return fxaa_luma(fxaa_sample(src, w, h, x, y));
+}
+
+// One FXAA pixel: neighbourhood luma, subpixel blend, edge blend. Returns the
+// resolved colour. `center` is a plain copy-out path for skipped pixels.
+static inline array<float, 3> fxaa_px(const Img& src, int w, int h, int x, int y) {
+    const array<float, 3>& rgb_m = src[(size_t)y * w + x];
+    float lm = fxaa_luma(rgb_m);
+    float ln = fxaa_luma_at(src, w, h, x, y - 1);      // up
+    float ls = fxaa_luma_at(src, w, h, x, y + 1);      // down
+    float le = fxaa_luma_at(src, w, h, x + 1, y);      // right
+    float lw = fxaa_luma_at(src, w, h, x - 1, y);      // left
+    float lne = fxaa_luma_at(src, w, h, x + 1, y - 1);
+    float lnw = fxaa_luma_at(src, w, h, x - 1, y - 1);
+    float lse = fxaa_luma_at(src, w, h, x + 1, y + 1);
+    float lsw = fxaa_luma_at(src, w, h, x - 1, y + 1);
+
+    float highest = max(max(max(max(ln, le), ls), lw), lm);
+    float lowest = min(min(min(min(ln, le), ls), lw), lm);
+    float contrast = highest - lowest;
+
+    // ShouldSkipPixel
+    float threshold = max(0.0312f, 0.063f * highest);
+    if (contrast < threshold) return rgb_m;
+
+    // DeterminePixelBlendFactor (SubpixelBlending = 1.0)
+    float f = 2.0f * (ln + le + ls + lw);
+    f += lne + lnw + lse + lsw;
+    f *= 1.0f / 12.0f;
+    f = fabsf(f - lm);
+    f = clamp(f / contrast, 0.0f, 1.0f);
+    float pixel_blend = smoothstep_s(f);
+    pixel_blend *= pixel_blend;
+
+    // DetermineEdge: pick the dominant edge orientation and its positive side.
+    float horizontal =
+        fabsf(ln + ls - 2.0f * lm) * 2.0f + fabsf(lne + lse - 2.0f * le) +
+        fabsf(lnw + lsw - 2.0f * lw);
+    float vertical =
+        fabsf(le + lw - 2.0f * lm) * 2.0f + fabsf(lne + lnw - 2.0f * ln) +
+        fabsf(lse + lsw - 2.0f * ls);
+    bool is_horizontal = horizontal >= vertical;
+
+    float pl = is_horizontal ? ln : le; // positive neighbour luma
+    float nl = is_horizontal ? ls : lw; // negative neighbour luma
+    float pg = fabsf(pl - lm);
+    float ng = fabsf(nl - lm);
+
+    float pixel_step = 1.0f; // in texels along the perpendicular axis
+    float opposite_lum, gradient;
+    if (pg < ng) {
+        pixel_step = -pixel_step;
+        opposite_lum = nl;
+        gradient = ng;
+    } else {
+        opposite_lum = pl;
+        gradient = pg;
+    }
+
+    // DetermineEdgeBlendFactor: walk both directions along the edge from the
+    // boundary between this pixel and its opposite neighbour.
+    float ex = (float)x, ey = (float)y;
+    if (is_horizontal)
+        ey += pixel_step * 0.5f;
+    else
+        ex += pixel_step * 0.5f;
+    float edge_lum = (lm + opposite_lum) * 0.5f;
+    float grad_thresh = gradient * 0.25f;
+
+    static const float ksteps[6] = {1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 4.0f};
+    float px = ex, py = ey;
+    float p_delta = 0, n_delta = 0;
+    bool p_at_end, n_at_end;
+    {
+        if (is_horizontal)
+            px += ksteps[0];
+        else
+            py += ksteps[0];
+        p_delta = fxaa_luma_bilinear(src, w, h, px, py) - edge_lum;
+        p_at_end = fabsf(p_delta) >= grad_thresh;
+        for (int i = 1; i < 6 && !p_at_end; i++) {
+            if (is_horizontal)
+                px += ksteps[i];
+            else
+                py += ksteps[i];
+            p_delta = fxaa_luma_bilinear(src, w, h, px, py) - edge_lum;
+            p_at_end = fabsf(p_delta) >= grad_thresh;
+        }
+        if (!p_at_end) {
+            if (is_horizontal)
+                px += 8.0f;
+            else
+                py += 8.0f;
+        }
+    }
+    {
+        float nx = ex, ny = ey;
+        if (is_horizontal)
+            nx -= ksteps[0];
+        else
+            ny -= ksteps[0];
+        n_delta = fxaa_luma_bilinear(src, w, h, nx, ny) - edge_lum;
+        n_at_end = fabsf(n_delta) >= grad_thresh;
+        for (int i = 1; i < 6 && !n_at_end; i++) {
+            if (is_horizontal)
+                nx -= ksteps[i];
+            else
+                ny -= ksteps[i];
+            n_delta = fxaa_luma_bilinear(src, w, h, nx, ny) - edge_lum;
+            n_at_end = fabsf(n_delta) >= grad_thresh;
+        }
+        if (!n_at_end) {
+            if (is_horizontal)
+                nx -= 8.0f;
+            else
+                ny -= 8.0f;
+        }
+        float p_dist = is_horizontal ? (px - (float)x) : (py - (float)y);
+        float n_dist = is_horizontal ? ((float)x - nx) : ((float)y - ny);
+        float shortest;
+        bool delta_sign;
+        if (p_dist <= n_dist) {
+            shortest = p_dist;
+            delta_sign = p_delta >= 0.0f;
+        } else {
+            shortest = n_dist;
+            delta_sign = n_delta >= 0.0f;
+        }
+        if (delta_sign == (lm - edge_lum >= 0.0f)) return rgb_m;
+        float edge_blend = 0.5f - shortest / (p_dist + n_dist);
+
+        float final_blend = max(pixel_blend, edge_blend);
+        float fx = (float)x, fy = (float)y;
+        if (is_horizontal)
+            fy += pixel_step * final_blend;
+        else
+            fx += pixel_step * final_blend;
+        return fxaa_sample(src, w, h, fx, fy);
+    }
+}
+
+static void fxaa_into(const Img& src, int w, int h, Img& out) {
+    if ((size_t)w * h > out.size()) out.resize((size_t)w * h);
+    if (w <= 0 || h <= 0) return;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) out[(size_t)y * w + x] = fxaa_px(src, w, h, x, y);
+}
+
+// Box-downsample the ssaa× post image back to the authored size. Averaging
+// happens in sRGB space: for a 2× box the error is below the 8-bit output
+// quantisation step, and it is what standard tools do.
+static void ssaa_shrink(const vector<uint8_t>& big, int rw, int rh, int w, int h,
+                        vector<uint8_t>& out) {
+    out.resize((size_t)w * h * 3);
+    if (big.size() < (size_t)rw * rh * 3) return;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            unsigned acc[3] = {0, 0, 0};
+            for (int dy = 0; dy < 2; dy++)
+                for (int dx = 0; dx < 2; dx++) {
+                    size_t i = ((size_t)(y * 2 + dy) * rw + (x * 2 + dx)) * 3;
+                    acc[0] += big[i];
+                    acc[1] += big[i + 1];
+                    acc[2] += big[i + 2];
+                }
+            size_t o = ((size_t)y * w + x) * 3;
+            out[o] = (uint8_t)((acc[0] + 2) / 4);
+            out[o + 1] = (uint8_t)((acc[1] + 2) / 4);
+            out[o + 2] = (uint8_t)((acc[2] + 2) / 4);
+        }
+    }
+}
