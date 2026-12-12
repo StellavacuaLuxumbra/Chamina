@@ -66,7 +66,7 @@
 }]
 ```
 
-- 版式：`anchor`（left/right/top/bottom/center）、`rotation`、`scale`、`skew`、`z`、`letter_spacing`；
+- 版式：`anchor`（left/right/top/bottom/center）、`rotation`、`scale`、`skew`、`z`、`letter_spacing`；`mask` 为归一化屏幕空间的矩形/圆形遮罩；
 - 动画：`impact` / `slam`（力量感）、`wipe`（擦除）、`spacing`（字距）、`block_rotate` / `block_scale`（整块变换）；
 - 材质：`gradient`、`char_colors[]`、多层 `outline`、`shadow`、`texture`（stripes/grid/noise）、`weight`（描边近似加粗）；
 - 布局：`layout: "vertical"`（竖排）或 `"layout": "arc"` + `arc: {radius,start,sweep}`（弧形路径）；
@@ -76,6 +76,11 @@
 可直接对照 `examples/impact.json`（力量感）、`examples/layout.json`（版式/遮罩）、
 `examples/type_lab.json`（多层描边/阴影/纹理/竖排/弧形）与
 `examples/audio_demo.json`（节拍/频段驱动）。
+
+当前边界：`weight` 用同色描边近似字重，不读取可变字体轴；弧形排版是
+圆弧路径（任意路径与多行正文可用多个文字块组合）；文字遮罩是屏幕空间
+矩形/圆形，不支持视频/贴图采样；Studio 的风格面板仍只覆盖 `gen` 的经典
+参数，新增字段通过场景 JSON / CLI 使用。
 
 ## 构建
 

@@ -234,6 +234,8 @@ frequency/phase`）、`wave`（波浪，键 `amplitude/frequency/spacing`）、
 - `anchor`（`left/right/top/bottom/center` 或 `[x,y]`，-1..1）、
   `rotation:[x,y,z]`（度）、`scale`（数字或 `[x,y,z]`）、`skew:[x,y]`（度）、
   `z`（绘制顺序，越大越靠上）、`letter_spacing`（比例）；
+- `mask:{shape:"rect"|"circle",x,y,w,h}`：归一化屏幕空间遮罩（矩形以
+  x/y 为左上角，圆形以 x/y 为圆心、w 为半径比例）；
 - `trail:{count,delay,alpha,color}`：残影/拖尾；
 - `material.gradient:{from,to}` 或 `material.char_colors:[...]`：逐字配色；
 - `material.outline` 可以是对象或数组（多层描边）；`material.weight`
