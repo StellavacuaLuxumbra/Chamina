@@ -467,10 +467,61 @@ static cloud_kfn cloud_kernel() {
     return fn;
 }
 
+// Deterministic 0..1 hash for screen-space particles (no frame state).
+static float fx_hash(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return (float)(x & 0xffffff) / 16777216.0f;
+}
+
+// Radial speed lines: short additive streaks around the frame centre, driven
+// by the impact envelope and audio energy. Screen-space and resolution
+// independent (all distances scale with min(w, h)).
+static void draw_speed_lines(Img& img, int w, int h, float t, float amount) {
+    amount = clamp(amount, 0.0f, 1.0f);
+    if (amount <= 0.002f || w <= 0 || h <= 0) return;
+    int n = (int)(18 + 78 * amount);
+    float cx = w * 0.5f, cy = h * 0.5f;
+    float unit = (float)min(w, h);
+    uint32_t frame = (uint32_t)(t * 24.0f);
+    for (int i = 0; i < n; i++) {
+        uint32_t seed = (uint32_t)i * 0x9e3779b9u ^ frame * 0x85ebca6bu;
+        float a = fx_hash(seed) * 6.2831853f + t * 0.35f;
+        float r0 = (0.18f + 0.55f * fx_hash(seed ^ 0x1234u)) * unit;
+        float len = (0.08f + 0.42f * fx_hash(seed ^ 0x5678u)) * unit;
+        float thick = 1.0f + 2.0f * fx_hash(seed ^ 0x9abcu);
+        float k = 0.55f + 0.45f * fx_hash(seed ^ 0xdef0u);
+        float ca = cosf(a), sa = sinf(a);
+        int steps = (int)(len * 1.4f) + 1;
+        for (int s = 0; s < steps; s++) {
+            float u = (float)s / (float)steps;
+            float r = r0 + len * u;
+            float px = cx + ca * r, py = cy + sa * r;
+            float fade = (1.0f - u) * (1.0f - u) * k * amount;
+            if (fade <= 0.002f) continue;
+            int x0 = (int)px, y0 = (int)py;
+            int span = (int)thick;
+            for (int dy = -span; dy <= span; dy++)
+                for (int dx = -span; dx <= span; dx++) {
+                    int x = x0 + dx, y = y0 + dy;
+                    if (x < 0 || y < 0 || x >= w || y >= h) continue;
+                    auto& c = img[(size_t)y * w + x];
+                    c[0] += fade * 0.95f;
+                    c[1] += fade * 0.98f;
+                    c[2] += fade * 1.0f;
+                }
+        }
+    }
+}
+
 // Full post chain, in place on f.color (safe: both paths consume the result
 // before the next frame re-renders it; the dome overwrites or the clear
 // resets every pixel). All intermediates persist across frames.
-static void finish(Frame& f, const json& meta, float flash, vector<uint8_t>& bytes) {
+static void finish(Frame& f, const json& meta, float flash, float hit, float energy,
+                   float t, vector<uint8_t>& bytes) {
     int w = f.w, h = f.h;
     if (meta.at("bloom").value("enabled", false)) {
         static Img bl;
@@ -492,13 +543,21 @@ static void finish(Frame& f, const json& meta, float flash, vector<uint8_t>& byt
     static Img srgb;
     if ((size_t)w * h > srgb.size()) srgb.resize((size_t)w * h);
     tonemap_into((const float*)f.color.data(), (float*)srgb.data(), f.color.size());
-    const Img* packed_src = &srgb;
+    Img* packed_src = &srgb;
     if (meta.value("fx", json::object()).value("enabled", false)) {
         auto& fx = meta.at("fx");
         static Img graded;
         grade_into(srgb, w, h, fx.value("chromatic", 0.0f), fx.value("vignette", 0.0f),
                    fx.value("saturation", 1.0f), flash, graded);
         packed_src = &graded;
+    }
+    {
+        auto& fx = meta.at("fx");
+        float sl = fx.value("speed_lines", 0.0f);
+        if (sl > 0) {
+            float amt = sl * (0.25f + 0.75f * hit) * (0.45f + 0.55f * energy);
+            draw_speed_lines(*packed_src, w, h, t, amt);
+        }
     }
     // FXAA last: it works on the display-referred sRGB image the grade (and
     // its chromatic fringes) produced. Off by default — scenes opt in with

@@ -29,6 +29,7 @@ static const Part kParts[] = {
     {"src/00_api.h"},
     {"src/01_core.cpp"},
     {"src/02_draw.cpp"},
+    {"src/02b_text_draw.cpp"},
     {"src/03_post.cpp"},
     {"src/04_skydome_simd.cpp"},
     {"src/05_gen_core.cpp"},

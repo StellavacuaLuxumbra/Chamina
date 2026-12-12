@@ -254,6 +254,11 @@ struct AnimState {
     Vec3 offset;
     Quat rotation = Quat::identity();
     float alpha = 1, scale = 1;
+    // Non-uniform scale for squash & stretch. Multiplied with `scale`.
+    Vec3 scale3{1, 1, 1};
+    // Emissive tint: colour * color, then + color_add (impact flash).
+    Vec3 color{1, 1, 1};
+    float color_add = 0;
 };
 
 static float num_or(const json& j, const char* key, float d) {
@@ -341,6 +346,39 @@ static AnimState eval_anim(const json& a, float t, size_t idx, float size,
         float u = clamp((t - delay) / max(dur, 1e-6f), 0.0f, 1.0f);
         float from = num_or(a, "from", 0.0f);
         st.scale = from + (1 - from) * ease_apply(a.value("ease", "back_out"), u);
+    } else if (type == "impact" || type == "slam") {
+        // A PV-style power hit: the glyph flies in, overshoots its final
+        // size, squashes on the landing frame, then settles. `slam` defaults
+        // to a front-of-camera approach; `impact` to a downward drop.
+        bool slam = type == "slam";
+        float dur = num_or(a, "duration", 0.52f);
+        float delay = char_delay(char_times, idx, num_or(a, "start_at", 0),
+                                 num_or(a, "stagger", 0.035f));
+        float u = clamp((t - delay) / max(dur, 1e-6f), 0.0f, 1.0f);
+        float from = num_or(a, "scale_from", slam ? 2.2f : 0.55f);
+        float over = num_or(a, "overshoot", slam ? 1.12f : 1.18f);
+        float dist = num_or(a, "distance", slam ? 0.0f : 1.2f);
+        Vec3 dir{0, slam ? 0.0f : -1.0f, slam ? 1.0f : 0.0f};
+        auto dit = a.find("direction");
+        if (dit != a.end() && dit->is_array() && dit->size() >= 2)
+            dir = Vec3{(*dit)[0].get<float>(), (*dit)[1].get<float>(),
+                       dit->size() > 2 ? (*dit)[2].get<float>() : 0.0f};
+        float eo = 1 - powf(1 - u, 3);
+        st.offset += dir * (dist * (1 - eo) * size);
+        // A single decaying hump produces the overshoot and the landing
+        // squash without introducing a second time parameter.
+        float hump = sinf((float)M_PI * powf(u, 0.62f)) * (1 - u);
+        st.scale = from + (1 - from) * eo + (over - 1) * hump;
+        float sq = num_or(a, "squash", 0.16f) * hump;
+        if (fabsf(dir.x) >= fabsf(dir.y))
+            st.scale3 = Vec3{1 + sq, 1 - sq * 0.8f, 1 + sq * 0.3f};
+        else
+            st.scale3 = Vec3{1 - sq * 0.8f, 1 + sq, 1 + sq * 0.3f};
+        float spin = num_or(a, "spin", 0) * (1 - eo) * 0.0174533f;
+        if (spin != 0) st.rotation = Quat::axis_angle(Vec3{0, 0, 1}, spin);
+        float fade = num_or(a, "fade_in", 0.08f);
+        if (fade > 1e-6f && u < fade) st.alpha = clamp(u / fade, 0.0f, 1.0f);
+        st.color_add += num_or(a, "flash", slam ? 0.5f : 0.35f) * hump;
     } else if (type == "wave") {
         float at = num_or(a, "start_at", 0);
         if (t >= at) {
@@ -366,6 +404,11 @@ static AnimState eval_all(const json& anims, float t, size_t idx, float size,
         out.rotation = out.rotation * st.rotation;
         out.alpha *= st.alpha;
         out.scale *= st.scale;
+        out.scale3 = Vec3{out.scale3.x * st.scale3.x, out.scale3.y * st.scale3.y,
+                          out.scale3.z * st.scale3.z};
+        out.color = Vec3{out.color.x * st.color.x, out.color.y * st.color.y,
+                         out.color.z * st.color.z};
+        out.color_add += st.color_add;
     }
     return out;
 }
@@ -495,6 +538,23 @@ static Cam update_camera(const json& o, float t, const vector<float>& cues,
         Vec3 dir = target - eye;
         float step = fx->value("punch", 0.0f) * hit * (0.55f + 0.45f * energy);
         eye = eye + dir.normalize() * step;
+    }
+    if (hit > 0 && fx) {
+        // Lateral camera kick (separate from the dolly punch): a short,
+        // decaying shove on the beat that sells the weight of the impact.
+        float kick = fx->value("kick", 0.0f) * hit * (0.45f + 0.55f * energy);
+        if (kick != 0) {
+            Vec3 kd{1, 0, 0};
+            auto kit = fx->find("kick_dir");
+            if (kit != fx->end() && kit->is_array() && kit->size() >= 2)
+                kd = Vec3{(*kit)[0].get<float>(), (*kit)[1].get<float>(),
+                          kit->size() > 2 ? (*kit)[2].get<float>() : 0.0f};
+            kd = kd.normalize();
+            eye = eye + kd * kick;
+            target = target + kd * kick;
+        }
+        float kick_roll = fx->value("kick_roll", 0.0f) * hit;
+        if (kick_roll != 0) roll += kick_roll;
     }
     Vec3 fwd = (target - eye).normalize();
     Vec3 right = Vec3{-fwd.z, 0, fwd.x}.normalize();
@@ -903,6 +963,10 @@ struct PreparedText {
     float vis_from = -INFINITY, vis_to = INFINITY;
     float total_width_em = 0;
     float hw = 1;
+    // Trail/echo: redraw the same glyphs at earlier times with falling alpha.
+    int trail_count = 0;
+    float trail_delay = 0.035f, trail_alpha = 0.35f;
+    float trail_color[3] = {1, 1, 1};
 };
 
 struct Window {
@@ -1433,6 +1497,11 @@ struct Sparks {
     vector<P> p;
 };
 
+struct World;
+
+// Defined in 02b_text_draw.cpp: per-glyph animation, trails and material pass.
+static void draw_texts(const World& world, Frame& f, const Cam& cam, float t, float tw);
+
 struct World {
     json scene, meta;
     AudioEnv env;
@@ -1440,6 +1509,10 @@ struct World {
     vector<float> cues;
     Window intro{2.0f, 1.6f, 6.0f, 1.3f}, outro{0, 3, 0, 2};
     vector<PreparedText> texts;
+    // Explicit impact events from the scene: {time, strength}. They feed the
+    // flash/punch envelope and the text-only hit-stop time warp.
+    vector<pair<float, float>> events;
+    float hitstop = 0;
     vector<RingSpec> rings;
     struct Bars {
         Vec3 center;
@@ -1461,6 +1534,21 @@ struct World {
         return meta.at("total_frames").get<float>() / meta.at("fps").get<float>();
     }
 
+    // Text-only time warp: each event freezes the glyph animation for
+    // `hitstop` seconds at the impact pose. Camera/background/audio stay on
+    // real time, so the shake and flash keep moving while the type "sticks".
+    float text_time(float t) const {
+        if (hitstop <= 0 || events.empty()) return t;
+        float acc = 0;
+        for (const auto& ev : events) {
+            float at = ev.first;
+            if (t < at) break;
+            if (t < at + hitstop) return at - acc;
+            acc += hitstop;
+        }
+        return t - acc;
+    }
+
     void prepare(const json& env_json) {
         if (env_json.is_object()) {
             env.fps = env_json.value("fps", 60.0f);
@@ -1469,6 +1557,26 @@ struct World {
             has_env = true;
         }
         float dur = duration();
+        hitstop = meta.value("fx", json::object()).value("hitstop", 0.0f);
+        if (auto ev = scene.find("events"); ev != scene.end() && ev->is_array()) {
+            for (const auto& e : *ev) {
+                float at = 0, strength = 1;
+                if (e.is_number()) {
+                    at = e.get<float>();
+                } else if (e.is_object()) {
+                    at = e.value("at", 0.0f);
+                    strength = e.value("strength", 1.0f);
+                } else {
+                    continue;
+                }
+                events.push_back({at, clamp(strength, 0.0f, 2.0f)});
+            }
+            sort(events.begin(), events.end(),
+                 [](const pair<float, float>& a, const pair<float, float>& b) {
+                     return a.first < b.first;
+                 });
+            for (const auto& e : events) cues.push_back(e.first);
+        }
         for (const auto& tx : scene.at("texts"))
             for (const auto& a : tx.at("animations")) {
                 // Older scenes may omit start_at on a fade; a missing cue is
@@ -1619,51 +1727,8 @@ struct World {
             }
         }
 
-        // text, far to near
-        vector<size_t> order(texts.size());
-        for (size_t i = 0; i < texts.size(); i++) order[i] = i;
-        sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return (texts[b].position - cam.eye).length() >
-                   (texts[a].position - cam.eye).length();
-        });
-        for (size_t bi : order) {
-            const auto& tx = texts[bi];
-            if (t < tx.vis_from || t > tx.vis_to) continue;
-            if (TRACE && !tx.chars.empty()) {
-                AnimState st0 = eval_all(*tx.anims, t, tx.chars[0].idx, tx.size, tx.char_times);
-                fprintf(stderr,
-                        "[dbg] text %zu a0=%.2f pos=(%.1f,%.1f) base0=(%.1f,%.1f) verts=%zu scale=%.2f\n",
-                        bi, tx.alpha * st0.alpha, tx.position.x, tx.position.y,
-                        tx.chars[0].base_position.x, tx.chars[0].base_position.y,
-                        tx.chars[0].mesh.verts.size(), st0.scale);
-            }
-            for (const auto& ch : tx.chars) {
-                AnimState st = eval_all(*tx.anims, t, ch.idx, tx.size, tx.char_times);
-                float alpha = tx.alpha * st.alpha;
-                if (alpha <= 0.002f || st.scale <= 1e-3f) continue;
-                float fr = follow_roll(cam.roll, t, ch.lands_at);
-                Quat q = st.rotation * Quat::axis_angle(Vec3{0, 0, 1}, fr);
-                float s = tx.size * st.scale;
-                Vec3 pos = ch.base_position + st.offset;
-                auto xf = [&](const array<float, 3>& v) {
-                    return pos + q.mul_vec3(Vec3{v[0] * s, v[1] * s, v[2] * s});
-                };
-                for (size_t k = 0; k + 2 < ch.mesh.indices.size(); k += 3) {
-                    uint32_t i0 = ch.mesh.indices[k], i1 = ch.mesh.indices[k + 1],
-                             i2 = ch.mesh.indices[k + 2];
-                    f.tri(cam, xf(ch.mesh.verts[i0]), xf(ch.mesh.verts[i1]),
-                          xf(ch.mesh.verts[i2]), tx.color_lin, alpha, 0);
-                }
-                if (tx.has_outline) {
-                    for (size_t k = 0; k + 2 < ch.hull.indices.size(); k += 3) {
-                        uint32_t i0 = ch.hull.indices[k], i1 = ch.hull.indices[k + 1],
-                                 i2 = ch.hull.indices[k + 2];
-                        f.tri(cam, xf(ch.hull.verts[i0]), xf(ch.hull.verts[i1]),
-                              xf(ch.hull.verts[i2]), tx.outline_lin, alpha, 2);
-                    }
-                }
-            }
-        }
+        // text, far to near (kept in 02b_text_draw.cpp to respect the chunk cap)
+        draw_texts(*this, f, cam, t, text_time(t));
 
         // follow offset + particles + viz
         Vec3 orbit_base{0, 0, 0};
@@ -1847,6 +1912,78 @@ struct World {
     }
 
 };
+// Per-glyph text pass: evaluates the animation stack, applies squash/stretch
+// and impact tint, and draws optional trail/echo copies. Split out of
+// 02_draw.cpp so every chunk stays under the 1000-line cap.
+
+static void draw_texts(const World& world, Frame& f, const Cam& cam, float t, float tw) {
+    const auto& texts = world.texts;
+    vector<size_t> order(texts.size());
+    for (size_t i = 0; i < texts.size(); i++) order[i] = i;
+    sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return (texts[b].position - cam.eye).length() >
+               (texts[a].position - cam.eye).length();
+    });
+    for (size_t bi : order) {
+        const auto& tx = texts[bi];
+        if (t < tx.vis_from || t > tx.vis_to) continue;
+        if (TRACE && !tx.chars.empty()) {
+            AnimState st0 = eval_all(*tx.anims, tw, tx.chars[0].idx, tx.size, tx.char_times);
+            fprintf(stderr,
+                    "[dbg] text %zu a0=%.2f pos=(%.1f,%.1f) base0=(%.1f,%.1f) verts=%zu scale=%.2f\n",
+                    bi, tx.alpha * st0.alpha, tx.position.x, tx.position.y,
+                    tx.chars[0].base_position.x, tx.chars[0].base_position.y,
+                    tx.chars[0].mesh.verts.size(), st0.scale);
+        }
+        int trails = clamp(tx.trail_count, 0, 8);
+        // Main pass first (it owns the depth buffer), then the older echoes.
+        for (int k = 0; k <= trails; k++) {
+            if (k > 0 && tx.trail_alpha <= 0.002f) break;
+            float te = tw - (float)k * tx.trail_delay;
+            float trail_gain = 1.0f;
+            if (k > 0) {
+                float u = 1.0f - (float)k / (float)(trails + 1);
+                trail_gain = tx.trail_alpha * u * u;
+            }
+            for (const auto& ch : tx.chars) {
+                AnimState st = eval_all(*tx.anims, te, ch.idx, tx.size, tx.char_times);
+                float alpha = tx.alpha * st.alpha * trail_gain;
+                if (alpha <= 0.002f || st.scale <= 1e-3f) continue;
+                float fr = world.follow_roll(cam.roll, t, ch.lands_at);
+                Quat q = st.rotation * Quat::axis_angle(Vec3{0, 0, 1}, fr);
+                float s = tx.size * st.scale;
+                Vec3 sv{s * st.scale3.x, s * st.scale3.y, s * st.scale3.z};
+                Vec3 pos = ch.base_position + st.offset;
+                auto xf = [&](const array<float, 3>& v) {
+                    return pos + q.mul_vec3(Vec3{v[0] * sv.x, v[1] * sv.y, v[2] * sv.z});
+                };
+                float col[3], ocol[3];
+                const float sc[3] = {st.color.x, st.color.y, st.color.z};
+                for (int c = 0; c < 3; c++) {
+                    float m = tx.trail_color[c];
+                    col[c] = (tx.color_lin[c] * sc[c] + st.color_add) *
+                             (k == 0 ? 1.0f : m);
+                    ocol[c] = (tx.outline_lin[c] * sc[c] + st.color_add) *
+                              (k == 0 ? 1.0f : m);
+                }
+                for (size_t i = 0; i + 2 < ch.mesh.indices.size(); i += 3) {
+                    uint32_t i0 = ch.mesh.indices[i], i1 = ch.mesh.indices[i + 1],
+                             i2 = ch.mesh.indices[i + 2];
+                    f.tri(cam, xf(ch.mesh.verts[i0]), xf(ch.mesh.verts[i1]),
+                          xf(ch.mesh.verts[i2]), col, alpha, 0);
+                }
+                if (tx.has_outline) {
+                    for (size_t i = 0; i + 2 < ch.hull.indices.size(); i += 3) {
+                        uint32_t i0 = ch.hull.indices[i], i1 = ch.hull.indices[i + 1],
+                                 i2 = ch.hull.indices[i + 2];
+                        f.tri(cam, xf(ch.hull.verts[i0]), xf(ch.hull.verts[i1]),
+                              xf(ch.hull.verts[i2]), ocol, alpha, 2);
+                    }
+                }
+            }
+        }
+    }
+}
 // ---------------------------------------------------------------------------
 // post (port of src/native/post.rs)
 // ---------------------------------------------------------------------------
@@ -3178,10 +3315,61 @@ static cloud_kfn cloud_kernel() {
     return fn;
 }
 
+// Deterministic 0..1 hash for screen-space particles (no frame state).
+static float fx_hash(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return (float)(x & 0xffffff) / 16777216.0f;
+}
+
+// Radial speed lines: short additive streaks around the frame centre, driven
+// by the impact envelope and audio energy. Screen-space and resolution
+// independent (all distances scale with min(w, h)).
+static void draw_speed_lines(Img& img, int w, int h, float t, float amount) {
+    amount = clamp(amount, 0.0f, 1.0f);
+    if (amount <= 0.002f || w <= 0 || h <= 0) return;
+    int n = (int)(18 + 78 * amount);
+    float cx = w * 0.5f, cy = h * 0.5f;
+    float unit = (float)min(w, h);
+    uint32_t frame = (uint32_t)(t * 24.0f);
+    for (int i = 0; i < n; i++) {
+        uint32_t seed = (uint32_t)i * 0x9e3779b9u ^ frame * 0x85ebca6bu;
+        float a = fx_hash(seed) * 6.2831853f + t * 0.35f;
+        float r0 = (0.18f + 0.55f * fx_hash(seed ^ 0x1234u)) * unit;
+        float len = (0.08f + 0.42f * fx_hash(seed ^ 0x5678u)) * unit;
+        float thick = 1.0f + 2.0f * fx_hash(seed ^ 0x9abcu);
+        float k = 0.55f + 0.45f * fx_hash(seed ^ 0xdef0u);
+        float ca = cosf(a), sa = sinf(a);
+        int steps = (int)(len * 1.4f) + 1;
+        for (int s = 0; s < steps; s++) {
+            float u = (float)s / (float)steps;
+            float r = r0 + len * u;
+            float px = cx + ca * r, py = cy + sa * r;
+            float fade = (1.0f - u) * (1.0f - u) * k * amount;
+            if (fade <= 0.002f) continue;
+            int x0 = (int)px, y0 = (int)py;
+            int span = (int)thick;
+            for (int dy = -span; dy <= span; dy++)
+                for (int dx = -span; dx <= span; dx++) {
+                    int x = x0 + dx, y = y0 + dy;
+                    if (x < 0 || y < 0 || x >= w || y >= h) continue;
+                    auto& c = img[(size_t)y * w + x];
+                    c[0] += fade * 0.95f;
+                    c[1] += fade * 0.98f;
+                    c[2] += fade * 1.0f;
+                }
+        }
+    }
+}
+
 // Full post chain, in place on f.color (safe: both paths consume the result
 // before the next frame re-renders it; the dome overwrites or the clear
 // resets every pixel). All intermediates persist across frames.
-static void finish(Frame& f, const json& meta, float flash, vector<uint8_t>& bytes) {
+static void finish(Frame& f, const json& meta, float flash, float hit, float energy,
+                   float t, vector<uint8_t>& bytes) {
     int w = f.w, h = f.h;
     if (meta.at("bloom").value("enabled", false)) {
         static Img bl;
@@ -3203,13 +3391,21 @@ static void finish(Frame& f, const json& meta, float flash, vector<uint8_t>& byt
     static Img srgb;
     if ((size_t)w * h > srgb.size()) srgb.resize((size_t)w * h);
     tonemap_into((const float*)f.color.data(), (float*)srgb.data(), f.color.size());
-    const Img* packed_src = &srgb;
+    Img* packed_src = &srgb;
     if (meta.value("fx", json::object()).value("enabled", false)) {
         auto& fx = meta.at("fx");
         static Img graded;
         grade_into(srgb, w, h, fx.value("chromatic", 0.0f), fx.value("vignette", 0.0f),
                    fx.value("saturation", 1.0f), flash, graded);
         packed_src = &graded;
+    }
+    {
+        auto& fx = meta.at("fx");
+        float sl = fx.value("speed_lines", 0.0f);
+        if (sl > 0) {
+            float amt = sl * (0.25f + 0.75f * hit) * (0.45f + 0.55f * energy);
+            draw_speed_lines(*packed_src, w, h, t, amt);
+        }
     }
     // FXAA last: it works on the display-referred sRGB image the grade (and
     // its chromatic fringes) produced. Off by default — scenes opt in with
@@ -6934,6 +7130,13 @@ Engine* engine_create(const char* scene_json, const char* audio_env_json,
                 }
                 tx.chars.push_back(move(ch));
             }
+            if (auto tr = spec.find("trail"); tr != spec.end() && tr->is_object()) {
+                tx.trail_count = tr->value("count", 0);
+                tx.trail_delay = max(tr->value("delay", 0.035f), 0.0f);
+                tx.trail_alpha = clamp(tr->value("alpha", 0.35f), 0.0f, 1.0f);
+                if (tr->contains("color") && (*tr)["color"].is_string())
+                    hex_linear((*tr)["color"].get<string>(), tx.trail_color);
+            }
             tx.hw = clamp(tx.total_width_em * tx.size * 0.5f, 1.0f, 9.0f);
             e->world.texts.push_back(move(tx));
         }
@@ -6988,14 +7191,14 @@ static void engine_render_frame(Engine* e, float t, vector<uint8_t>& rgb) {
     static Frame fr;
     e->world.render_frame_into(t, fr);
     auto& fx = e->meta.at("fx");
-    float flash = 0;
+    float flash = 0, hit = 0, energy = 0;
     if (fx.value("enabled", false)) {
-        float bands[64], bass, energy;
+        float bands[64], bass;
         e->world.env.sample(t, bands, bass, energy);
-        float hit = hit_envelope(e->world.cues, t, fx.value("hit_duration", 0.35f));
+        hit = hit_envelope(e->world.cues, t, fx.value("hit_duration", 0.35f));
         flash = fx.value("flash", 0.0f) * hit * (0.45f + 0.55f * energy);
     }
-    finish(fr, e->meta, flash, rgb);  // fills in place, keeps rgb's capacity
+    finish(fr, e->meta, flash, hit, energy, t, rgb);  // fills in place, keeps rgb's capacity
 }
 
 void engine_render_rgb(Engine* e, float t, unsigned char* rgb) {
@@ -7105,15 +7308,15 @@ int engine_encode_video_cb(Engine* e, unsigned from, unsigned frames, const char
             e->world.render_frame_into(t, fr);
             auto tf = chrono::steady_clock::now();
             auto& fx = e->meta.at("fx");
-            float flash = 0;
+            float flash = 0, hit = 0, energy = 0;
             if (fx.value("enabled", false)) {
-                float bands[64], bass, energy;
+                float bands[64], bass;
                 e->world.env.sample(t, bands, bass, energy);
-                float hit = hit_envelope(e->world.cues, t, fx.value("hit_duration", 0.35f));
+                hit = hit_envelope(e->world.cues, t, fx.value("hit_duration", 0.35f));
                 flash = fx.value("flash", 0.0f) * hit * (0.45f + 0.55f * energy);
             }
             static vector<uint8_t> rgb;
-            finish(fr, e->meta, flash, rgb);
+            finish(fr, e->meta, flash, hit, energy, t, rgb);
             prof_render += chrono::duration<double>(tf - tr).count();
             prof_finish += chrono::duration<double>(chrono::steady_clock::now() - tf).count();
             const uint8_t* frame_data = rgb.data();

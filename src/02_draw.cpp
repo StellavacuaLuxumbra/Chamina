@@ -28,6 +28,10 @@ struct PreparedText {
     float vis_from = -INFINITY, vis_to = INFINITY;
     float total_width_em = 0;
     float hw = 1;
+    // Trail/echo: redraw the same glyphs at earlier times with falling alpha.
+    int trail_count = 0;
+    float trail_delay = 0.035f, trail_alpha = 0.35f;
+    float trail_color[3] = {1, 1, 1};
 };
 
 struct Window {
@@ -558,6 +562,11 @@ struct Sparks {
     vector<P> p;
 };
 
+struct World;
+
+// Defined in 02b_text_draw.cpp: per-glyph animation, trails and material pass.
+static void draw_texts(const World& world, Frame& f, const Cam& cam, float t, float tw);
+
 struct World {
     json scene, meta;
     AudioEnv env;
@@ -565,6 +574,10 @@ struct World {
     vector<float> cues;
     Window intro{2.0f, 1.6f, 6.0f, 1.3f}, outro{0, 3, 0, 2};
     vector<PreparedText> texts;
+    // Explicit impact events from the scene: {time, strength}. They feed the
+    // flash/punch envelope and the text-only hit-stop time warp.
+    vector<pair<float, float>> events;
+    float hitstop = 0;
     vector<RingSpec> rings;
     struct Bars {
         Vec3 center;
@@ -586,6 +599,21 @@ struct World {
         return meta.at("total_frames").get<float>() / meta.at("fps").get<float>();
     }
 
+    // Text-only time warp: each event freezes the glyph animation for
+    // `hitstop` seconds at the impact pose. Camera/background/audio stay on
+    // real time, so the shake and flash keep moving while the type "sticks".
+    float text_time(float t) const {
+        if (hitstop <= 0 || events.empty()) return t;
+        float acc = 0;
+        for (const auto& ev : events) {
+            float at = ev.first;
+            if (t < at) break;
+            if (t < at + hitstop) return at - acc;
+            acc += hitstop;
+        }
+        return t - acc;
+    }
+
     void prepare(const json& env_json) {
         if (env_json.is_object()) {
             env.fps = env_json.value("fps", 60.0f);
@@ -594,6 +622,26 @@ struct World {
             has_env = true;
         }
         float dur = duration();
+        hitstop = meta.value("fx", json::object()).value("hitstop", 0.0f);
+        if (auto ev = scene.find("events"); ev != scene.end() && ev->is_array()) {
+            for (const auto& e : *ev) {
+                float at = 0, strength = 1;
+                if (e.is_number()) {
+                    at = e.get<float>();
+                } else if (e.is_object()) {
+                    at = e.value("at", 0.0f);
+                    strength = e.value("strength", 1.0f);
+                } else {
+                    continue;
+                }
+                events.push_back({at, clamp(strength, 0.0f, 2.0f)});
+            }
+            sort(events.begin(), events.end(),
+                 [](const pair<float, float>& a, const pair<float, float>& b) {
+                     return a.first < b.first;
+                 });
+            for (const auto& e : events) cues.push_back(e.first);
+        }
         for (const auto& tx : scene.at("texts"))
             for (const auto& a : tx.at("animations")) {
                 // Older scenes may omit start_at on a fade; a missing cue is
@@ -744,51 +792,8 @@ struct World {
             }
         }
 
-        // text, far to near
-        vector<size_t> order(texts.size());
-        for (size_t i = 0; i < texts.size(); i++) order[i] = i;
-        sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-            return (texts[b].position - cam.eye).length() >
-                   (texts[a].position - cam.eye).length();
-        });
-        for (size_t bi : order) {
-            const auto& tx = texts[bi];
-            if (t < tx.vis_from || t > tx.vis_to) continue;
-            if (TRACE && !tx.chars.empty()) {
-                AnimState st0 = eval_all(*tx.anims, t, tx.chars[0].idx, tx.size, tx.char_times);
-                fprintf(stderr,
-                        "[dbg] text %zu a0=%.2f pos=(%.1f,%.1f) base0=(%.1f,%.1f) verts=%zu scale=%.2f\n",
-                        bi, tx.alpha * st0.alpha, tx.position.x, tx.position.y,
-                        tx.chars[0].base_position.x, tx.chars[0].base_position.y,
-                        tx.chars[0].mesh.verts.size(), st0.scale);
-            }
-            for (const auto& ch : tx.chars) {
-                AnimState st = eval_all(*tx.anims, t, ch.idx, tx.size, tx.char_times);
-                float alpha = tx.alpha * st.alpha;
-                if (alpha <= 0.002f || st.scale <= 1e-3f) continue;
-                float fr = follow_roll(cam.roll, t, ch.lands_at);
-                Quat q = st.rotation * Quat::axis_angle(Vec3{0, 0, 1}, fr);
-                float s = tx.size * st.scale;
-                Vec3 pos = ch.base_position + st.offset;
-                auto xf = [&](const array<float, 3>& v) {
-                    return pos + q.mul_vec3(Vec3{v[0] * s, v[1] * s, v[2] * s});
-                };
-                for (size_t k = 0; k + 2 < ch.mesh.indices.size(); k += 3) {
-                    uint32_t i0 = ch.mesh.indices[k], i1 = ch.mesh.indices[k + 1],
-                             i2 = ch.mesh.indices[k + 2];
-                    f.tri(cam, xf(ch.mesh.verts[i0]), xf(ch.mesh.verts[i1]),
-                          xf(ch.mesh.verts[i2]), tx.color_lin, alpha, 0);
-                }
-                if (tx.has_outline) {
-                    for (size_t k = 0; k + 2 < ch.hull.indices.size(); k += 3) {
-                        uint32_t i0 = ch.hull.indices[k], i1 = ch.hull.indices[k + 1],
-                                 i2 = ch.hull.indices[k + 2];
-                        f.tri(cam, xf(ch.hull.verts[i0]), xf(ch.hull.verts[i1]),
-                              xf(ch.hull.verts[i2]), tx.outline_lin, alpha, 2);
-                    }
-                }
-            }
-        }
+        // text, far to near (kept in 02b_text_draw.cpp to respect the chunk cap)
+        draw_texts(*this, f, cam, t, text_time(t));
 
         // follow offset + particles + viz
         Vec3 orbit_base{0, 0, 0};

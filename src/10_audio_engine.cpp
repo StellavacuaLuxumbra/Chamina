@@ -705,6 +705,13 @@ Engine* engine_create(const char* scene_json, const char* audio_env_json,
                 }
                 tx.chars.push_back(move(ch));
             }
+            if (auto tr = spec.find("trail"); tr != spec.end() && tr->is_object()) {
+                tx.trail_count = tr->value("count", 0);
+                tx.trail_delay = max(tr->value("delay", 0.035f), 0.0f);
+                tx.trail_alpha = clamp(tr->value("alpha", 0.35f), 0.0f, 1.0f);
+                if (tr->contains("color") && (*tr)["color"].is_string())
+                    hex_linear((*tr)["color"].get<string>(), tx.trail_color);
+            }
             tx.hw = clamp(tx.total_width_em * tx.size * 0.5f, 1.0f, 9.0f);
             e->world.texts.push_back(move(tx));
         }
@@ -759,14 +766,14 @@ static void engine_render_frame(Engine* e, float t, vector<uint8_t>& rgb) {
     static Frame fr;
     e->world.render_frame_into(t, fr);
     auto& fx = e->meta.at("fx");
-    float flash = 0;
+    float flash = 0, hit = 0, energy = 0;
     if (fx.value("enabled", false)) {
-        float bands[64], bass, energy;
+        float bands[64], bass;
         e->world.env.sample(t, bands, bass, energy);
-        float hit = hit_envelope(e->world.cues, t, fx.value("hit_duration", 0.35f));
+        hit = hit_envelope(e->world.cues, t, fx.value("hit_duration", 0.35f));
         flash = fx.value("flash", 0.0f) * hit * (0.45f + 0.55f * energy);
     }
-    finish(fr, e->meta, flash, rgb);  // fills in place, keeps rgb's capacity
+    finish(fr, e->meta, flash, hit, energy, t, rgb);  // fills in place, keeps rgb's capacity
 }
 
 void engine_render_rgb(Engine* e, float t, unsigned char* rgb) {
@@ -876,15 +883,15 @@ int engine_encode_video_cb(Engine* e, unsigned from, unsigned frames, const char
             e->world.render_frame_into(t, fr);
             auto tf = chrono::steady_clock::now();
             auto& fx = e->meta.at("fx");
-            float flash = 0;
+            float flash = 0, hit = 0, energy = 0;
             if (fx.value("enabled", false)) {
-                float bands[64], bass, energy;
+                float bands[64], bass;
                 e->world.env.sample(t, bands, bass, energy);
-                float hit = hit_envelope(e->world.cues, t, fx.value("hit_duration", 0.35f));
+                hit = hit_envelope(e->world.cues, t, fx.value("hit_duration", 0.35f));
                 flash = fx.value("flash", 0.0f) * hit * (0.45f + 0.55f * energy);
             }
             static vector<uint8_t> rgb;
-            finish(fr, e->meta, flash, rgb);
+            finish(fr, e->meta, flash, hit, energy, t, rgb);
             prof_render += chrono::duration<double>(tf - tr).count();
             prof_finish += chrono::duration<double>(chrono::steady_clock::now() - tf).count();
             const uint8_t* frame_data = rgb.data();

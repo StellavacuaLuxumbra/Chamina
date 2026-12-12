@@ -141,6 +141,11 @@ struct AnimState {
     Vec3 offset;
     Quat rotation = Quat::identity();
     float alpha = 1, scale = 1;
+    // Non-uniform scale for squash & stretch. Multiplied with `scale`.
+    Vec3 scale3{1, 1, 1};
+    // Emissive tint: colour * color, then + color_add (impact flash).
+    Vec3 color{1, 1, 1};
+    float color_add = 0;
 };
 
 static float num_or(const json& j, const char* key, float d) {
@@ -228,6 +233,39 @@ static AnimState eval_anim(const json& a, float t, size_t idx, float size,
         float u = clamp((t - delay) / max(dur, 1e-6f), 0.0f, 1.0f);
         float from = num_or(a, "from", 0.0f);
         st.scale = from + (1 - from) * ease_apply(a.value("ease", "back_out"), u);
+    } else if (type == "impact" || type == "slam") {
+        // A PV-style power hit: the glyph flies in, overshoots its final
+        // size, squashes on the landing frame, then settles. `slam` defaults
+        // to a front-of-camera approach; `impact` to a downward drop.
+        bool slam = type == "slam";
+        float dur = num_or(a, "duration", 0.52f);
+        float delay = char_delay(char_times, idx, num_or(a, "start_at", 0),
+                                 num_or(a, "stagger", 0.035f));
+        float u = clamp((t - delay) / max(dur, 1e-6f), 0.0f, 1.0f);
+        float from = num_or(a, "scale_from", slam ? 2.2f : 0.55f);
+        float over = num_or(a, "overshoot", slam ? 1.12f : 1.18f);
+        float dist = num_or(a, "distance", slam ? 0.0f : 1.2f);
+        Vec3 dir{0, slam ? 0.0f : -1.0f, slam ? 1.0f : 0.0f};
+        auto dit = a.find("direction");
+        if (dit != a.end() && dit->is_array() && dit->size() >= 2)
+            dir = Vec3{(*dit)[0].get<float>(), (*dit)[1].get<float>(),
+                       dit->size() > 2 ? (*dit)[2].get<float>() : 0.0f};
+        float eo = 1 - powf(1 - u, 3);
+        st.offset += dir * (dist * (1 - eo) * size);
+        // A single decaying hump produces the overshoot and the landing
+        // squash without introducing a second time parameter.
+        float hump = sinf((float)M_PI * powf(u, 0.62f)) * (1 - u);
+        st.scale = from + (1 - from) * eo + (over - 1) * hump;
+        float sq = num_or(a, "squash", 0.16f) * hump;
+        if (fabsf(dir.x) >= fabsf(dir.y))
+            st.scale3 = Vec3{1 + sq, 1 - sq * 0.8f, 1 + sq * 0.3f};
+        else
+            st.scale3 = Vec3{1 - sq * 0.8f, 1 + sq, 1 + sq * 0.3f};
+        float spin = num_or(a, "spin", 0) * (1 - eo) * 0.0174533f;
+        if (spin != 0) st.rotation = Quat::axis_angle(Vec3{0, 0, 1}, spin);
+        float fade = num_or(a, "fade_in", 0.08f);
+        if (fade > 1e-6f && u < fade) st.alpha = clamp(u / fade, 0.0f, 1.0f);
+        st.color_add += num_or(a, "flash", slam ? 0.5f : 0.35f) * hump;
     } else if (type == "wave") {
         float at = num_or(a, "start_at", 0);
         if (t >= at) {
@@ -253,6 +291,11 @@ static AnimState eval_all(const json& anims, float t, size_t idx, float size,
         out.rotation = out.rotation * st.rotation;
         out.alpha *= st.alpha;
         out.scale *= st.scale;
+        out.scale3 = Vec3{out.scale3.x * st.scale3.x, out.scale3.y * st.scale3.y,
+                          out.scale3.z * st.scale3.z};
+        out.color = Vec3{out.color.x * st.color.x, out.color.y * st.color.y,
+                         out.color.z * st.color.z};
+        out.color_add += st.color_add;
     }
     return out;
 }
@@ -382,6 +425,23 @@ static Cam update_camera(const json& o, float t, const vector<float>& cues,
         Vec3 dir = target - eye;
         float step = fx->value("punch", 0.0f) * hit * (0.55f + 0.45f * energy);
         eye = eye + dir.normalize() * step;
+    }
+    if (hit > 0 && fx) {
+        // Lateral camera kick (separate from the dolly punch): a short,
+        // decaying shove on the beat that sells the weight of the impact.
+        float kick = fx->value("kick", 0.0f) * hit * (0.45f + 0.55f * energy);
+        if (kick != 0) {
+            Vec3 kd{1, 0, 0};
+            auto kit = fx->find("kick_dir");
+            if (kit != fx->end() && kit->is_array() && kit->size() >= 2)
+                kd = Vec3{(*kit)[0].get<float>(), (*kit)[1].get<float>(),
+                          kit->size() > 2 ? (*kit)[2].get<float>() : 0.0f};
+            kd = kd.normalize();
+            eye = eye + kd * kick;
+            target = target + kd * kick;
+        }
+        float kick_roll = fx->value("kick_roll", 0.0f) * hit;
+        if (kick_roll != 0) roll += kick_roll;
     }
     Vec3 fwd = (target - eye).normalize();
     Vec3 right = Vec3{-fwd.z, 0, fwd.x}.normalize();

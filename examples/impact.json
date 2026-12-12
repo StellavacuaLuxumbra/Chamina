@@ -1,0 +1,181 @@
+{
+  "width": 1920,
+  "height": 1080,
+  "fps": 30,
+  "duration": 6,
+  "background": "#041018",
+  "hdr": true,
+  "fxaa": true,
+  "font_fallback": [
+    "C:\\Windows\\Fonts\\msyh.ttc",
+    "C:\\Windows\\Fonts\\msyh.ttf",
+    "C:\\Windows\\Fonts\\segoeui.ttf",
+    "C:\\Windows\\Fonts\\arial.ttf"
+  ],
+  "bloom": {
+    "enabled": true,
+    "intensity": 0.2,
+    "threshold": 0.85,
+    "scale": 1.25,
+    "high_quality": true
+  },
+  "dof": {
+    "enabled": true,
+    "focal_distance": 14,
+    "focal_radius": 1,
+    "sensor_height": 0.035,
+    "aperture_f_stops": 5.6
+  },
+  "camera": {
+    "fov": 0.8726646,
+    "near": 0.01,
+    "far": 500,
+    "hdr": true
+  },
+  "camera_animation": {
+    "type": "orbit",
+    "radius": 14,
+    "elevation": 0.06,
+    "speed": 0.05,
+    "start_yaw": 1.18,
+    "target": [0, 0.6, 0]
+  },
+  "lights": {
+    "key_color": "#fff5e6",
+    "key_illuminance": 3000,
+    "key_dir": [0.6, 0.8, 0.5],
+    "rim_color": "#5a80ff",
+    "rim_illuminance": 1200,
+    "rim_dir": [-0.4, 0.1, -1],
+    "fill_color": "#d9e6ff",
+    "fill_illuminance": 600,
+    "fill_dir": [-0.7, 0.2, 0.6],
+    "ambient_color": "#0a0a1a",
+    "ambient_brightness": 40
+  },
+  "seed": 12648430,
+  "fx": {
+    "enabled": true,
+    "flash": 0.4,
+    "punch": 0.5,
+    "kick": 0.35,
+    "kick_dir": [1, 0, 0],
+    "kick_roll": 0.012,
+    "speed_lines": 0.9,
+    "hitstop": 0.07,
+    "hit_duration": 0.5,
+    "chromatic": 0.0016,
+    "vignette": 0.12,
+    "saturation": 1.12
+  },
+  "events": [
+    { "at": 0.9, "strength": 1.0 },
+    { "at": 2.2, "strength": 0.9 },
+    { "at": 3.6, "strength": 1.0 },
+    { "at": 5.0, "strength": 0.8 }
+  ],
+  "texts": [
+    {
+      "text": "力量",
+      "size": 3.2,
+      "depth": 0.18,
+      "position": [0, 1.1, 0],
+      "alpha": 1,
+      "material": {
+        "type": "neon",
+        "color": "#ff3b6b",
+        "strength": 1.9,
+        "outline": { "color": "#fff0f4", "width": 0.022, "strength": 1.0 }
+      },
+      "trail": { "count": 4, "delay": 0.03, "alpha": 0.42, "color": "#ff3b6b" },
+      "animations": [
+        {
+          "type": "impact",
+          "start_at": 0.9,
+          "duration": 0.52,
+          "stagger": 0.06,
+          "direction": [0, -1, 0],
+          "distance": 1.7,
+          "scale_from": 0.45,
+          "overshoot": 1.24,
+          "squash": 0.24,
+          "spin": 4,
+          "flash": 0.9
+        },
+        {
+          "type": "fade",
+          "start_at": 0.9,
+          "duration": 0.35,
+          "stagger": 0.06,
+          "fade_out_at": 5.4,
+          "fade_out": 0.5
+        }
+      ]
+    },
+    {
+      "text": "IMPACT",
+      "size": 1.5,
+      "depth": 0.12,
+      "position": [0, -1.2, 0.1],
+      "alpha": 1,
+      "material": {
+        "type": "neon",
+        "color": "#7df9ff",
+        "strength": 1.7,
+        "outline": { "color": "#eafcff", "width": 0.018, "strength": 1.0 }
+      },
+      "trail": { "count": 3, "delay": 0.04, "alpha": 0.35, "color": "#7df9ff" },
+      "animations": [
+        {
+          "type": "slam",
+          "start_at": 2.2,
+          "duration": 0.48,
+          "stagger": 0.035,
+          "scale_from": 2.4,
+          "overshoot": 1.14,
+          "squash": 0.18,
+          "flash": 0.7
+        },
+        {
+          "type": "fade",
+          "start_at": 2.2,
+          "duration": 0.25,
+          "stagger": 0.035,
+          "fade_out_at": 5.4,
+          "fade_out": 0.5
+        }
+      ]
+    },
+    {
+      "text": "KINETIC TYPOGRAPHY",
+      "size": 0.62,
+      "depth": 0.06,
+      "position": [0, -2.4, 0.1],
+      "alpha": 1,
+      "material": {
+        "type": "neon",
+        "color": "#ffe9ec",
+        "strength": 1.2,
+        "outline": { "color": "#ffffff", "width": 0.01, "strength": 0.8 }
+      },
+      "animations": [
+        {
+          "type": "slide",
+          "start_at": 3.6,
+          "duration": 0.5,
+          "stagger": 0.02,
+          "delta": [0.0, -0.6, 0.0],
+          "ease": "back_out"
+        },
+        {
+          "type": "fade",
+          "start_at": 3.6,
+          "duration": 0.3,
+          "stagger": 0.02,
+          "fade_out_at": 5.4,
+          "fade_out": 0.4
+        }
+      ]
+    }
+  ]
+}
