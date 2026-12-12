@@ -1,0 +1,116 @@
+{
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "duration": 4,
+  "background": "#05060a",
+  "hdr": true,
+  "fxaa": true,
+  "font_fallback": [
+    "C:\\Windows\\Fonts\\msyh.ttc",
+    "C:\\Windows\\Fonts\\msyh.ttf",
+    "C:\\Windows\\Fonts\\segoeui.ttf",
+    "C:\\Windows\\Fonts\\arial.ttf"
+  ],
+  "bloom": { "enabled": true, "intensity": 0.18, "threshold": 0.88, "scale": 1.25, "high_quality": true },
+  "dof": { "enabled": true, "focal_distance": 14, "focal_radius": 1, "sensor_height": 0.035, "aperture_f_stops": 5.6 },
+  "camera": { "fov": 0.8726646, "near": 0.01, "far": 500, "hdr": true },
+  "camera_animation": { "type": "orbit", "radius": 16, "elevation": 0.06, "speed": 0.04, "start_yaw": 1.18, "target": [0, 0.5, 0] },
+  "lights": {
+    "key_color": "#fff5e6", "key_illuminance": 3000, "key_dir": [0.6, 0.8, 0.5],
+    "rim_color": "#5a80ff", "rim_illuminance": 1200, "rim_dir": [-0.4, 0.1, -1],
+    "fill_color": "#d9e6ff", "fill_illuminance": 600, "fill_dir": [-0.7, 0.2, 0.6],
+    "ambient_color": "#0a0a1a", "ambient_brightness": 40
+  },
+  "seed": 424242,
+  "fx": { "enabled": true, "chromatic": 0.001, "vignette": 0.18, "saturation": 1.12, "scanlines": 0.06, "grain": 0.05 },
+  "texts": [
+    {
+      "text": "霓虹",
+      "size": 2.2,
+      "depth": 0.16,
+      "position": [0, 2.5, 0],
+      "alpha": 1,
+      "material": {
+        "type": "neon",
+        "color": "#ff4d8d",
+        "strength": 1.1,
+        "gradient": { "from": "#ff4d8d", "to": "#ffd166" },
+        "weight": 0.012,
+        "outline": [
+          { "color": "#ff9ec4", "width": 0.035, "strength": 1.0 },
+          { "color": "#ffffff", "width": 0.018, "strength": 1.0 }
+        ],
+        "shadow": { "color": "#120510", "alpha": 0.7, "offset": [0.07, -0.07] },
+        "texture": "stripes",
+        "texture_scale": 26,
+        "texture_speed": 1.5
+      },
+      "animations": [
+        { "type": "pop", "start_at": 0.4, "duration": 0.6, "stagger": 0.08, "from": 0.2, "ease": "back_out" },
+        { "type": "fade", "start_at": 0.4, "duration": 0.3, "stagger": 0.08, "fade_out_at": 3.4, "fade_out": 0.5 }
+      ]
+    },
+    {
+      "text": "竖排",
+      "size": 1.15,
+      "depth": 0.1,
+      "position": [-6.2, 0.4, 0],
+      "layout": "vertical",
+      "anchor": "center",
+      "alpha": 1,
+      "material": {
+        "type": "neon",
+        "color": "#7df9ff",
+        "strength": 1.0,
+        "outline": { "color": "#eafcff", "width": 0.018, "strength": 0.8 },
+        "shadow": { "color": "#001018", "alpha": 0.6, "offset": [0.05, -0.05] }
+      },
+      "animations": [
+        { "type": "fall", "start_at": 0.7, "duration": 0.7, "stagger": 0.08, "height": 0.8, "gravity": -1.5 },
+        { "type": "fade", "start_at": 0.7, "duration": 0.3, "stagger": 0.08, "fade_out_at": 3.4, "fade_out": 0.5 }
+      ]
+    },
+    {
+      "text": "STRIPES",
+      "size": 0.9,
+      "depth": 0.08,
+      "position": [6.0, 0.6, 0],
+      "anchor": "right",
+      "rotation": [0, 0, 6],
+      "alpha": 1,
+      "material": {
+        "type": "neon",
+        "color": "#c084fc",
+        "strength": 1.0,
+        "texture": "grid",
+        "texture_scale": 40,
+        "texture_speed": 2.0,
+        "outline": { "color": "#f3e8ff", "width": 0.02, "strength": 0.8 }
+      },
+      "animations": [
+        { "type": "slide", "start_at": 1.0, "duration": 0.6, "stagger": 0.03, "delta": [1, 0, 0], "ease": "back_out" },
+        { "type": "fade", "start_at": 1.0, "duration": 0.3, "stagger": 0.03, "fade_out_at": 3.4, "fade_out": 0.5 }
+      ]
+    },
+    {
+      "text": "CIRCULAR TYPE",
+      "size": 0.62,
+      "depth": 0.06,
+      "position": [0, -0.4, 0],
+      "layout": "arc",
+      "arc": { "radius": 3.2, "start": 205, "sweep": 130 },
+      "alpha": 1,
+      "material": {
+        "type": "neon",
+        "color": "#ffe9ec",
+        "strength": 1.0,
+        "outline": { "color": "#ffffff", "width": 0.012, "strength": 0.7 }
+      },
+      "animations": [
+        { "type": "spacing", "start_at": 1.4, "duration": 1.0, "from": 0.7, "to": 1.15, "ease": "ease_in_out_cubic" },
+        { "type": "fade", "start_at": 1.4, "duration": 0.4, "stagger": 0.02, "fade_out_at": 3.4, "fade_out": 0.5 }
+      ]
+    }
+  ]
+}

@@ -259,6 +259,14 @@ struct AnimState {
     // Emissive tint: colour * color, then + color_add (impact flash).
     Vec3 color{1, 1, 1};
     float color_add = 0;
+    // Block-level transforms: letter-spacing scale (around the block centre),
+    // uniform block scale, and a rotation of the whole block.
+    float spacing = 1, block_scale = 1;
+    Quat block_rotation = Quat::identity();
+    // Directional per-glyph reveal (wipe transition).
+    bool wipe_set = false;
+    float wipe = 1, wipe_soft = 0.08f;
+    int wipe_axis = 0;  // 0 = x, 1 = y
 };
 
 static float num_or(const json& j, const char* key, float d) {
@@ -379,6 +387,49 @@ static AnimState eval_anim(const json& a, float t, size_t idx, float size,
         float fade = num_or(a, "fade_in", 0.08f);
         if (fade > 1e-6f && u < fade) st.alpha = clamp(u / fade, 0.0f, 1.0f);
         st.color_add += num_or(a, "flash", slam ? 0.5f : 0.35f) * hump;
+    } else if (type == "spacing") {
+        // Letter-spacing multiplier around the block centre. 1 = authored
+        // spacing, values > 1 spread the line, < 1 compress it.
+        float at = num_or(a, "start_at", 0);
+        float dur = num_or(a, "duration", 0.0f);
+        float u = dur > 1e-6f ? clamp((t - at) / dur, 0.0f, 1.0f) : (t >= at ? 1.0f : 0.0f);
+        float from = num_or(a, "from", 1.0f), to = num_or(a, "to", num_or(a, "value", 1.0f));
+        st.spacing = from + (to - from) * ease_apply(a.value("ease", "smooth"), u);
+    } else if (type == "block_rotate") {
+        float at = num_or(a, "start_at", 0);
+        float angle;
+        if (a.contains("speed")) {
+            angle = num_or(a, "speed", 0) * (t - at);
+        } else {
+            float dur = num_or(a, "duration", 0.0f);
+            float u = dur > 1e-6f ? clamp((t - at) / dur, 0.0f, 1.0f)
+                                  : (t >= at ? 1.0f : 0.0f);
+            float from = num_or(a, "from", 0), to = num_or(a, "to", 0);
+            angle = from + (to - from) * ease_apply(a.value("ease", "smooth"), u);
+        }
+        Vec3 axis{0, 0, 1};
+        if (auto ax = a.find("axis"); ax != a.end() && ax->is_array() && ax->size() >= 2)
+            axis = Vec3{(*ax)[0].get<float>(), (*ax)[1].get<float>(),
+                        ax->size() > 2 ? (*ax)[2].get<float>() : 0.0f};
+        st.block_rotation = Quat::axis_angle(axis, angle * 0.0174533f);
+    } else if (type == "block_scale") {
+        float at = num_or(a, "start_at", 0);
+        float dur = num_or(a, "duration", 0.0f);
+        float u = dur > 1e-6f ? clamp((t - at) / dur, 0.0f, 1.0f) : (t >= at ? 1.0f : 0.0f);
+        float from = num_or(a, "from", 1.0f), to = num_or(a, "to", num_or(a, "value", 1.0f));
+        st.block_scale = from + (to - from) * ease_apply(a.value("ease", "smooth"), u);
+    } else if (type == "wipe") {
+        float at = num_or(a, "start_at", 0);
+        float dur = num_or(a, "duration", 0.6f);
+        float u = dur > 1e-6f ? clamp((t - at) / dur, 0.0f, 1.0f) : (t >= at ? 1.0f : 0.0f);
+        float from = num_or(a, "from", 0.0f), to = num_or(a, "to", 1.0f);
+        st.wipe_set = true;
+        st.wipe = from + (to - from) * ease_apply(a.value("ease", "ease_in_out_cubic"), u);
+        st.wipe_soft = max(num_or(a, "soft", 0.08f), 1e-4f);
+        string dir = a.value("direction", "right");
+        if (dir == "up" || dir == "down") st.wipe_axis = 1;
+        if (auto ax = a.find("axis"); ax != a.end() && ax->is_array() && !ax->empty())
+            st.wipe_axis = fabsf((*ax)[0].get<float>()) < 0.5f ? 1 : 0;
     } else if (type == "wave") {
         float at = num_or(a, "start_at", 0);
         if (t >= at) {
@@ -409,6 +460,15 @@ static AnimState eval_all(const json& anims, float t, size_t idx, float size,
         out.color = Vec3{out.color.x * st.color.x, out.color.y * st.color.y,
                          out.color.z * st.color.z};
         out.color_add += st.color_add;
+        out.spacing *= st.spacing;
+        out.block_scale *= st.block_scale;
+        out.block_rotation = out.block_rotation * st.block_rotation;
+        if (st.wipe_set) {
+            out.wipe_set = true;
+            out.wipe = min(out.wipe, st.wipe);
+            out.wipe_soft = st.wipe_soft;
+            out.wipe_axis = st.wipe_axis;
+        }
     }
     return out;
 }
@@ -933,14 +993,20 @@ static Mesh smooth_hull(const Mesh& glyph, float width) {
     }
     return hull;
 }
-// ---------------------------------------------------------------------------
-// prepared scene
-// ---------------------------------------------------------------------------
+// Prepared-scene types: text blocks, glyphs, visibility windows and the
+// sampled audio envelope. Split from 02_draw.cpp so the raster/text chunks
+// stay under the 1000-line cap.
 
 struct PreparedChar {
     size_t idx;
     Vec3 base_position;
-    Mesh mesh, hull;
+    // Block-centred local offset (already multiplied by the text size). The
+    // draw pass re-applies letter-spacing / block transforms to this.
+    Vec3 local;
+    float tint[3] = {1, 1, 1};  // per-char colour (gradient / char_colors)
+    Mesh mesh;
+    vector<Mesh> hulls;          // one inflated hull per material outline layer
+    Quat path_rot = Quat::identity();  // arc layout tangent
     float lands_at;
 };
 
@@ -952,9 +1018,9 @@ struct PreparedText {
     bool neon;
     float color_lin[3];
     float strength;
-    bool has_outline;
-    float outline_lin[3];
-    float outline_strength;
+    // Outline layers, widest first. Colours already include their strength.
+    vector<float> outline_widths;
+    vector<array<float, 3>> outline_cols;
     const json* anims;
     const json* char_times;
     // Block-level visibility window from its fade anims (the only alpha
@@ -967,6 +1033,29 @@ struct PreparedText {
     int trail_count = 0;
     float trail_delay = 0.035f, trail_alpha = 0.35f;
     float trail_color[3] = {1, 1, 1};
+    // Block transform / layout.
+    Quat base_rot = Quat::identity();
+    Vec3 base_scale{1, 1, 1};
+    float skew_x = 0, skew_y = 0;  // radians
+    float spacing0 = 1;            // authored letter-spacing multiplier
+    float z = 0;                   // explicit paint order (higher = on top)
+    // Normalised screen-space mask; rect uses x/y as top-left, circle as centre.
+    bool mask_on = false, mask_circle = false;
+    float mask_x = 0, mask_y = 0, mask_w = 1, mask_h = 1;
+    // Shadow / procedural texture / alternate layout.
+    bool has_shadow = false;
+    float shadow_col[3] = {0, 0, 0};
+    float shadow_alpha = 0.55f;
+    Vec3 shadow_off{0.06f, -0.06f, 0};
+    int texture = 0;  // 0 none, 1 stripes, 2 grid, 3 noise
+    float texture_scale = 30, texture_speed = 0;
+    bool vertical = false, arc = false;
+    float arc_radius = 4, arc_start = -60, arc_sweep = 120;
+    // Audio mapping (band < 0 = bass). Values are 0..1 multipliers.
+    bool audio_on = false;
+    int audio_band = -1;
+    float audio_scale = 0, audio_x = 0, audio_y = 0;
+    float audio_rot = 0, audio_glow = 0, audio_spacing = 0, audio_beat = 0;
 };
 
 struct Window {
@@ -1005,6 +1094,12 @@ struct AudioEnv {
         energy = sum / 64;
     }
 };
+// ---------------------------------------------------------------------------
+// prepared scene
+// ---------------------------------------------------------------------------
+
+// Prepared scene types (PreparedChar/PreparedText/Window/AudioEnv) live
+// in 02a_scene_types.cpp.
 
 static uint32_t mulberry(uint32_t& state) {
     state += 0x6D2B79F5u;
@@ -1023,6 +1118,22 @@ struct Frame {
     int w = 0, h = 0;
     vector<array<float, 3>> color;
     vector<float> depth;
+    // Optional fragment clip (screen pixels, inclusive). Only the text pass
+    // enables it; all other geometry keeps the default disabled state.
+    bool clip_on = false, clip_circle = false;
+    int clip_x0 = 0, clip_y0 = 0, clip_x1 = 0, clip_y1 = 0;
+    float clip_cx = 0, clip_cy = 0, clip_r = 0;
+    // Painter's-depth bias for explicit text z-order; reset after the pass.
+    float depth_bias = 0;
+    void set_clip_rect(int x0, int y0, int x1, int y1) {
+        clip_on = true; clip_circle = false;
+        clip_x0 = x0; clip_y0 = y0; clip_x1 = x1; clip_y1 = y1;
+    }
+    void set_clip_circle(float cx, float cy, float r) {
+        clip_on = true; clip_circle = true;
+        clip_cx = cx; clip_cy = cy; clip_r = r;
+    }
+    void clear_clip() { clip_on = false; }
 
     void clear() {
         fill(color.begin(), color.end(), array<float, 3>{0, 0, 0});
@@ -1070,7 +1181,15 @@ struct Frame {
                 float w1 = ((cx2 - x) * (ay - y) - (cy2 - y) * (ax - x)) * inv;
                 float w2 = 1 - w0 - w1;
                 if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-                float z = az * w0 + bz * w1 + cz * w2;
+                if (clip_on) {
+                    if (clip_circle) {
+                        float dx = x - clip_cx, dy = y - clip_cy;
+                        if (dx * dx + dy * dy > clip_r * clip_r) continue;
+                    } else if (px < clip_x0 || px > clip_x1 || py < clip_y0 || py > clip_y1) {
+                        continue;
+                    }
+                }
+                float z = az * w0 + bz * w1 + cz * w2 + depth_bias;
                 size_t i = (size_t)py * w + px;
                 if (z >= depth[i]) continue;
                 depth[i] = z;
@@ -1513,6 +1632,7 @@ struct World {
     // flash/punch envelope and the text-only hit-stop time warp.
     vector<pair<float, float>> events;
     float hitstop = 0;
+    vector<float> beats;  // detected onsets (seconds), sorted
     vector<RingSpec> rings;
     struct Bars {
         Vec3 center;
@@ -1549,6 +1669,45 @@ struct World {
         return t - acc;
     }
 
+    float beat_env(float t) const {
+        float best = 0;
+        for (float b : beats) {
+            float u = (t - b) / 0.18f;
+            if (u >= 0 && u <= 1) best = max(best, (1 - u) * (1 - u));
+            if (b > t) break;
+        }
+        return best;
+    }
+
+    // Onset detector on the precomputed spectrum: positive bass/energy flux
+    // against an adaptive running mean, with a 160 ms refractory window.
+    void detect_beats() {
+        if (env.data.empty()) return;
+        float dt = 1.0f / max(env.fps, 1.0f);
+        float prev_b = 0, prev_e = 0, avg = 0.02f, last = -10;
+        for (size_t i = 0; i < env.data.size(); i++) {
+            const auto& row = env.data[i];
+            if (row.empty()) continue;
+            int n = (int)min<size_t>(64, row.size());
+            int nb = min(8, n);
+            float b = 0, e = 0;
+            for (int j = 0; j < n; j++) e += row[j];
+            for (int j = 0; j < nb; j++) b += row[j];
+            e /= n;
+            b /= max(nb, 1);
+            float flux = max(0.0f, b - prev_b) * 0.75f + max(0.0f, e - prev_e) * 0.25f;
+            avg = avg * 0.97f + flux * 0.03f;
+            float t = (float)i * dt;
+            if (flux > avg * 1.9f + 0.012f && t - last > 0.16f) {
+                beats.push_back(t);
+                last = t;
+            }
+            prev_b = b;
+            prev_e = e;
+        }
+        sort(beats.begin(), beats.end());
+    }
+
     void prepare(const json& env_json) {
         if (env_json.is_object()) {
             env.fps = env_json.value("fps", 60.0f);
@@ -1557,6 +1716,10 @@ struct World {
             has_env = true;
         }
         float dur = duration();
+        detect_beats();
+        if (TRACE && !beats.empty())
+            fprintf(stderr, "[dbg] beats=%zu first=%.2f last=%.2f\n", beats.size(),
+                    beats.front(), beats.back());
         hitstop = meta.value("fx", json::object()).value("hitstop", 0.0f);
         if (auto ev = scene.find("events"); ev != scene.end() && ev->is_array()) {
             for (const auto& e : *ev) {
@@ -1606,6 +1769,10 @@ struct World {
             }
         if (!isfinite(first_lyric)) first_lyric = min(dur * 0.1f, 16.5f);
         intro = {2.0f, 1.6f, max(first_lyric - 0.7f, 6.0f), 1.3f};
+        // Beat onsets feed the impact envelope only after intro/outro windows
+        // are fixed, so enabling beats never moves the authored sections.
+        if (meta.value("fx", json::object()).value("beats", false))
+            for (float b : beats) cues.push_back(b);
 
         RingSpec outro_ring{Vec3{0, 0.8f, -1.2f}, 4.0f, 5.6f, 0, 0.045f, 0.06f, 0.9f, 2.2f, 0.95f, outro, {}, {}, {}};
         RingSpec intro_ring{Vec3{0, 0.55f, -1.9f}, 2.9f, 4.3f, -0.15f, 0.03f, 0.05f, 0.7f, 1.7f, 0.8f, intro, {}, {}, {}};
@@ -1916,17 +2083,339 @@ struct World {
 // and impact tint, and draws optional trail/echo copies. Split out of
 // 02_draw.cpp so every chunk stays under the 1000-line cap.
 
+static Quat pt_euler(float rx, float ry, float rz) {
+    const float D = 0.0174532925f;
+    return Quat::axis_angle(Vec3{0, 0, 1}, rz * D) *
+           Quat::axis_angle(Vec3{0, 1, 0}, ry * D) *
+           Quat::axis_angle(Vec3{1, 0, 0}, rx * D);
+}
+
+// Cheap deterministic noise for procedural text fills.
+static float pt_noise(float x, float y) {
+    float v = sinf(x * 12.9898f + y * 78.233f) * 43758.5453f;
+    return v - floorf(v);
+}
+
+// Anchor: -1 left/bottom, 0 centre, +1 right/top. Strings accept left/right/
+// top/bottom/centre and combinations such as "top_left".
+static void pt_anchor(const json& spec, float& ax, float& ay) {
+    ax = ay = 0;
+    auto it = spec.find("anchor");
+    if (it == spec.end()) return;
+    if (it->is_array() && !it->empty()) {
+        ax = (*it)[0].get<float>();
+        if (it->size() > 1) ay = (*it)[1].get<float>();
+    } else if (it->is_string()) {
+        string s = it->get<string>();
+        if (s.find("left") != string::npos) ax = -1;
+        if (s.find("right") != string::npos) ax = 1;
+        if (s.find("top") != string::npos) ay = 1;
+        if (s.find("bottom") != string::npos) ay = -1;
+    }
+    ax = clamp(ax, -1.0f, 1.0f);
+    ay = clamp(ay, -1.0f, 1.0f);
+}
+
+// Build PreparedText meshes for every scene text block. Split out of
+// engine_create so 10_audio_engine.cpp has room for the audio-mapping layer.
+static void prepare_texts(World& world, FontEngine& fe, const json& scene) {
+    for (const auto& spec : scene.at("texts")) {
+        PreparedText tx;
+        tx.position = Vec3{spec.at("position")[0].get<float>(),
+                           spec.at("position")[1].get<float>(),
+                           spec.at("position")[2].get<float>()};
+        tx.size = spec.at("size").get<float>();
+        tx.alpha = spec.value("alpha", 1.0f);
+        tx.anims = &spec.at("animations");
+        tx.char_times = spec.contains("char_times") ? &spec.at("char_times") : nullptr;
+        tx.z = spec.value("z", 0.0f);
+        tx.spacing0 = max(0.0f, 1.0f + spec.value("letter_spacing", 0.0f));
+        {
+            float rx = 0, ry = 0, rz = 0;
+            if (auto r = spec.find("rotation"); r != spec.end()) {
+                if (r->is_number()) rz = r->get<float>();
+                else if (r->is_array() && r->size() >= 2) {
+                    rx = (*r)[0].get<float>();
+                    ry = (*r)[1].get<float>();
+                    if (r->size() > 2) rz = (*r)[2].get<float>();
+                }
+            }
+            tx.base_rot = pt_euler(rx, ry, rz);
+            if (auto s = spec.find("scale"); s != spec.end()) {
+                if (s->is_number()) {
+                    float v = s->get<float>();
+                    tx.base_scale = Vec3{v, v, v};
+                } else if (s->is_array() && s->size() >= 2) {
+                    tx.base_scale = Vec3{(*s)[0].get<float>(), (*s)[1].get<float>(),
+                                         s->size() > 2 ? (*s)[2].get<float>() : 1.0f};
+                }
+            }
+            if (auto k = spec.find("skew"); k != spec.end() && k->is_array() && k->size() >= 2) {
+                const float D = 0.0174532925f;
+                tx.skew_x = tanf((*k)[0].get<float>() * D);
+                tx.skew_y = tanf((*k)[1].get<float>() * D);
+            }
+            if (auto m = spec.find("mask"); m != spec.end() && m->is_object()) {
+                tx.mask_on = true;
+                tx.mask_circle = m->value("shape", "rect") == "circle";
+                tx.mask_x = m->value("x", 0.0f);
+                tx.mask_y = m->value("y", 0.0f);
+                tx.mask_w = m->value("w", m->value("r", 1.0f));
+                tx.mask_h = m->value("h", tx.mask_w);
+            }
+        }
+        {
+            // Fade anims define the block's visible span (unchanged P0 logic).
+            bool has_fade = false, all_bounded = true;
+            float lo = INFINITY, hi = -INFINITY;
+            for (const auto& a : spec.at("animations")) {
+                if (a.value("type", "") != "fade") continue;
+                has_fade = true;
+                lo = min(lo, a.value("start_at", 0.0f));
+                auto fo_it = a.find("fade_out_at");
+                if (fo_it != a.end() && fo_it->is_number())
+                    hi = max(hi, fo_it->get<float>() + a.value("fade_out", 0.45f));
+                else
+                    all_bounded = false;
+            }
+            if (has_fade) {
+                tx.vis_from = lo - 5.0f;
+                if (all_bounded) tx.vis_to = hi + 5.0f;
+            }
+        }
+        tx.neon = true;
+        auto& mat = spec.at("material");
+        hex_linear(mat.at("color").get<string>(), tx.color_lin);
+        tx.strength = mat.value("strength", 1.0f);
+        for (int k = 0; k < 3; k++) tx.color_lin[k] *= tx.strength;
+        // Outline layers: single object or array, plus an optional `weight`
+        // layer painted in the fill colour (cheap fake-bold).
+        vector<pair<float, array<float, 3>>> outline_layers;
+        auto add_outline = [&](const json& o) {
+            if (!o.is_object() || !o.contains("color") || !o["color"].is_string()) return;
+            float c[3];
+            hex_linear(o["color"].get<string>(), c);
+            float st = o.value("strength", 1.0f);
+            for (int k = 0; k < 3; k++) c[k] *= st;
+            outline_layers.push_back({o.value("width", 0.02f), {c[0], c[1], c[2]}});
+        };
+        if (auto o = mat.find("outline"); o != mat.end()) {
+            if (o->is_object()) add_outline(*o);
+            else if (o->is_array())
+                for (const auto& e : *o) add_outline(e);
+        }
+        if (float weight = mat.value("weight", 0.0f); weight > 0)
+            outline_layers.push_back({weight, {tx.color_lin[0], tx.color_lin[1], tx.color_lin[2]}});
+        sort(outline_layers.begin(), outline_layers.end(),
+             [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& l : outline_layers) {
+            tx.outline_widths.push_back(l.first);
+            tx.outline_cols.push_back(l.second);
+        }
+        // Shadow / texture / alternate layout.
+        if (auto sh = mat.find("shadow"); sh != mat.end() && sh->is_object()) {
+            tx.has_shadow = true;
+            float c[3] = {0, 0, 0};
+            if (sh->contains("color") && (*sh)["color"].is_string())
+                hex_linear((*sh)["color"].get<string>(), c);
+            for (int k = 0; k < 3; k++) tx.shadow_col[k] = c[k];
+            tx.shadow_alpha = clamp(sh->value("alpha", 0.55f), 0.0f, 1.0f);
+            if (auto off = sh->find("offset"); off != sh->end() && off->is_array() && off->size() >= 2)
+                tx.shadow_off = Vec3{(*off)[0].get<float>(), (*off)[1].get<float>(), 0};
+        }
+        string tex = mat.value("texture", "");
+        tx.texture = tex == "stripes" ? 1 : tex == "grid" ? 2 : tex == "noise" ? 3 : 0;
+        tx.texture_scale = mat.value("texture_scale", 30.0f);
+        tx.texture_speed = mat.value("texture_speed", 0.0f);
+        string layout = spec.value("layout", "");
+        tx.vertical = layout == "vertical";
+        tx.arc = layout == "arc";
+        if (tx.arc && spec.contains("arc") && spec["arc"].is_object()) {
+            auto& a = spec["arc"];
+            tx.arc_radius = a.value("radius", 4.0f);
+            tx.arc_start = a.value("start", -60.0f);
+            tx.arc_sweep = a.value("sweep", 120.0f);
+        }
+        if (auto au = spec.find("audio"); au != spec.end() && au->is_object()) {
+            tx.audio_on = true;
+            if (au->contains("band")) {
+                if ((*au)["band"].is_number()) tx.audio_band = (*au)["band"].get<int>();
+                else if ((*au)["band"].is_string() &&
+                         (*au)["band"].get<string>() == "bass")
+                    tx.audio_band = -1;
+            }
+            tx.audio_scale = au->value("scale", 0.0f);
+            tx.audio_x = au->value("x", 0.0f);
+            tx.audio_y = au->value("y", 0.0f);
+            tx.audio_rot = au->value("rot", 0.0f);
+            tx.audio_glow = au->value("glow", 0.0f);
+            tx.audio_spacing = au->value("spacing", 0.0f);
+            tx.audio_beat = au->value("beat", 0.0f);
+        }
+        // Per-char tint: explicit char_colors array first, else a horizontal
+        // material gradient. Values are 1,1,1 when neither is present.
+        vector<array<float, 3>> char_tints;
+        if (auto cc = mat.find("char_colors"); cc != mat.end() && cc->is_array()) {
+            for (const auto& c : *cc) {
+                if (!c.is_string()) continue;
+                float lin[3];
+                hex_linear(c.get<string>(), lin);
+                char_tints.push_back({lin[0], lin[1], lin[2]});
+            }
+        }
+        bool has_grad = false;
+        float grad_from[3] = {1, 1, 1}, grad_to[3] = {1, 1, 1};
+        if (auto g = mat.find("gradient"); g != mat.end() && g->is_object()) {
+            has_grad = true;
+            hex_linear(g->value("from", "#ffffff"), grad_from);
+            hex_linear(g->value("to", "#ffffff"), grad_to);
+        }
+        // layout (port of src/text/layout.rs)
+        const string& text = spec.at("text").get<string>();
+        float cursor = 0, max_asc = -1e30f, min_desc = 1e30f;
+        struct Item {
+            uint32_t cp;
+            int glyph;
+            float advance_em, center_x;
+        };
+        vector<Item> items;
+        for (size_t i = 0; i < text.size();) {
+            size_t nx;
+            uint32_t cp = fe.codepoint(text, i, nx);
+            i = nx;
+            int glyph = fe.find_glyph(cp);
+            float adv, lsb;
+            fe.h_metrics(glyph, adv, lsb);
+            max_asc = max(max_asc, fe.ascender);
+            min_desc = min(min_desc, fe.descender);
+            items.push_back({cp, glyph, adv, cursor + adv * 0.5f});
+            cursor += adv;
+        }
+        float total_width = cursor;
+        float line_center_y = (max_asc + min_desc) * 0.5f;
+        float half = total_width * 0.5f;
+        float half_h = (max_asc - min_desc) * 0.5f;
+        float ax = 0, ay = 0;
+        pt_anchor(spec, ax, ay);
+        // fit_width (port of export::build)
+        float size = tx.size;
+        if (spec.contains("fit_width")) {
+            float budget = spec.at("fit_width").get<float>();
+            float w = total_width * size;
+            if (w > budget && budget > 0 && w > 0) size *= budget / w;
+        }
+        tx.size = size;
+        tx.total_width_em = total_width;
+        float depth = spec.value("depth", 0.09f);
+        const json* cts = tx.char_times;
+        for (size_t gi = 0; gi < items.size(); gi++) {
+            auto& it = items[gi];
+            float cx_local, cy_local;
+            Quat path_rot = Quat::identity();
+            if (tx.arc) {
+                float u = clamp(it.center_x / max(total_width, 1e-6f), 0.0f, 1.0f);
+                float ang = (tx.arc_start + tx.arc_sweep * u) * 0.0174532925f;
+                cx_local = cosf(ang) * tx.arc_radius;
+                cy_local = sinf(ang) * tx.arc_radius;
+                path_rot = Quat::axis_angle(Vec3{0, 0, 1}, ang + 1.5707963f);
+            } else if (tx.vertical) {
+                cx_local = 0;
+                cy_local = half - it.center_x - ay * half;
+            } else {
+                cx_local = it.center_x - half - ax * half;
+                cy_local = -line_center_y - ay * half_h;
+            }
+            bool empty = it.glyph == 0 || fe.glyph_empty(it.glyph);
+            PreparedChar ch;
+            ch.idx = gi;
+            ch.path_rot = path_rot;
+            ch.lands_at = 0;
+            for (const auto& a : spec.at("animations")) {
+                if (a.value("type", "") == "fade") {
+                    float sa = a.value("start_at", 0.0f), stg = a.value("stagger", 0.04f);
+                    if (cts && gi < cts->size() && (*cts)[gi].is_number())
+                        ch.lands_at = (*cts)[gi].get<float>();
+                    else ch.lands_at = sa + (float)gi * stg;
+                }
+            }
+            if (!char_tints.empty()) {
+                const auto& t = char_tints[gi % char_tints.size()];
+                ch.tint[0] = t[0]; ch.tint[1] = t[1]; ch.tint[2] = t[2];
+            } else if (has_grad) {
+                float u = clamp(it.center_x / max(total_width, 1e-6f), 0.0f, 1.0f);
+                for (int c = 0; c < 3; c++)
+                    ch.tint[c] = grad_from[c] + (grad_to[c] - grad_from[c]) * u;
+            }
+            if (empty) {
+                // no mesh, but the char still occupies the index stream
+                Vec3 local{(cx_local - it.advance_em * 0.5f) * size, cy_local * size, 0};
+                ch.local = local;
+                ch.base_position = tx.position + local;
+                tx.chars.push_back(move(ch));
+                continue;
+            }
+            if (TRACE) {
+                fprintf(stderr, "[trace] mesh glyph=%d\n", it.glyph);
+                fflush(stderr);
+            }
+            float org_x = 0, org_y = 0;
+            if (!build_glyph_mesh(fe, it.glyph, depth, ch.mesh, org_x, org_y)) {
+                Vec3 local{(cx_local - it.advance_em * 0.5f) * size, cy_local * size, 0};
+                ch.local = local;
+                ch.base_position = tx.position + local;
+                tx.chars.push_back(move(ch));
+                continue;
+            }
+            // Keep the original arithmetic order: org is added in em space
+            // before the single size multiply.
+            Vec3 local{(cx_local - it.advance_em * 0.5f + org_x) * size,
+                       (cy_local + org_y) * size, 0};
+            ch.local = local;
+            ch.base_position = tx.position + local;
+            if (!tx.outline_widths.empty()) {
+                ch.hulls.reserve(tx.outline_widths.size());
+                for (float ow : tx.outline_widths)
+                    ch.hulls.push_back(smooth_hull(ch.mesh, ow));
+            }
+            tx.chars.push_back(move(ch));
+        }
+        if (auto tr = spec.find("trail"); tr != spec.end() && tr->is_object()) {
+            tx.trail_count = tr->value("count", 0);
+            tx.trail_delay = max(tr->value("delay", 0.035f), 0.0f);
+            tx.trail_alpha = clamp(tr->value("alpha", 0.35f), 0.0f, 1.0f);
+            if (tr->contains("color") && (*tr)["color"].is_string())
+                hex_linear((*tr)["color"].get<string>(), tx.trail_color);
+        }
+        tx.hw = clamp(tx.total_width_em * tx.size * 0.5f, 1.0f, 9.0f);
+        world.texts.push_back(move(tx));
+    }
+}
+
 static void draw_texts(const World& world, Frame& f, const Cam& cam, float t, float tw) {
     const auto& texts = world.texts;
+    float bands[64], bass, energy;
+    world.env.sample(t, bands, bass, energy);
+    float beat = world.beat_env(t);
     vector<size_t> order(texts.size());
     for (size_t i = 0; i < texts.size(); i++) order[i] = i;
     sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (texts[a].z != texts[b].z) return texts[a].z < texts[b].z;
         return (texts[b].position - cam.eye).length() >
                (texts[a].position - cam.eye).length();
     });
     for (size_t bi : order) {
         const auto& tx = texts[bi];
         if (t < tx.vis_from || t > tx.vis_to) continue;
+        f.depth_bias = -tx.z * 0.002f;
+        if (tx.mask_on) {
+            if (tx.mask_circle)
+                f.set_clip_circle(tx.mask_x * f.w, tx.mask_y * f.h,
+                                  tx.mask_w * (float)min(f.w, f.h));
+            else
+                f.set_clip_rect((int)(tx.mask_x * f.w), (int)(tx.mask_y * f.h),
+                                (int)((tx.mask_x + tx.mask_w) * f.w),
+                                (int)((tx.mask_y + tx.mask_h) * f.h));
+        }
         if (TRACE && !tx.chars.empty()) {
             AnimState st0 = eval_all(*tx.anims, tw, tx.chars[0].idx, tx.size, tx.char_times);
             fprintf(stderr,
@@ -1947,24 +2436,91 @@ static void draw_texts(const World& world, Frame& f, const Cam& cam, float t, fl
             }
             for (const auto& ch : tx.chars) {
                 AnimState st = eval_all(*tx.anims, te, ch.idx, tx.size, tx.char_times);
+                if (tx.audio_on) {
+                    float av = tx.audio_band < 0
+                                   ? bass
+                                   : bands[clamp(tx.audio_band, 0, 63)];
+                    st.scale *= 1 + tx.audio_scale * av;
+                    st.spacing *= 1 + tx.audio_spacing * av;
+                    st.offset.x += tx.audio_x * av * tx.size;
+                    st.offset.y += tx.audio_y * av * tx.size;
+                    if (tx.audio_rot != 0)
+                        st.rotation = Quat::axis_angle(
+                                          Vec3{0, 0, 1}, tx.audio_rot * av * 0.0174533f) *
+                                      st.rotation;
+                    st.color_add += tx.audio_glow * av;
+                    st.scale *= 1 + tx.audio_beat * beat;
+                }
                 float alpha = tx.alpha * st.alpha * trail_gain;
                 if (alpha <= 0.002f || st.scale <= 1e-3f) continue;
+                if (st.wipe_set && st.wipe < 1.0f) {
+                    float halfw = max(tx.total_width_em * tx.size * 0.5f, 1e-4f);
+                    float u = st.wipe_axis == 0
+                                  ? clamp((ch.local.x + halfw) / (2 * halfw), 0.0f, 1.0f)
+                                  : clamp(ch.local.y / max(tx.size * 2.0f, 1e-4f) + 0.5f,
+                                          0.0f, 1.0f);
+                    alpha *= clamp((st.wipe - u) / st.wipe_soft + 0.5f, 0.0f, 1.0f);
+                    if (alpha <= 0.002f) continue;
+                }
                 float fr = world.follow_roll(cam.roll, t, ch.lands_at);
-                Quat q = st.rotation * Quat::axis_angle(Vec3{0, 0, 1}, fr);
+                Quat q = ch.path_rot * st.rotation * Quat::axis_angle(Vec3{0, 0, 1}, fr);
                 float s = tx.size * st.scale;
                 Vec3 sv{s * st.scale3.x, s * st.scale3.y, s * st.scale3.z};
-                Vec3 pos = ch.base_position + st.offset;
-                auto xf = [&](const array<float, 3>& v) {
-                    return pos + q.mul_vec3(Vec3{v[0] * sv.x, v[1] * sv.y, v[2] * sv.z});
+                // Block-level layout: letter spacing (around the block centre),
+                // shear, base scale, base rotation and animated block transform.
+                // The same block matrix is applied to glyph vertices so scale
+                // and rotation affect the type itself, not just its positions.
+                Vec3 local = ch.local;
+                if (tx.vertical)
+                    local.y *= tx.spacing0 * st.spacing;
+                else
+                    local.x *= tx.spacing0 * st.spacing;
+                Quat bq = tx.base_rot * st.block_rotation;
+                auto block_xf = [&](Vec3 v) {
+                    Vec3 sk{v.x + tx.skew_x * v.y, v.y + tx.skew_y * v.x, v.z};
+                    return bq.mul_vec3(Vec3{sk.x * tx.base_scale.x * st.block_scale,
+                                            sk.y * tx.base_scale.y * st.block_scale,
+                                            sk.z * tx.base_scale.z * st.block_scale});
                 };
-                float col[3], ocol[3];
+                Vec3 pos = tx.position + block_xf(local) + st.offset;
+                auto xf = [&](const array<float, 3>& v) {
+                    Vec3 p{v[0] * sv.x, v[1] * sv.y, v[2] * sv.z};
+                    return pos + q.mul_vec3(block_xf(p));
+                };
+                float tex = 1.0f;
+                if (tx.texture == 1) {
+                    tex = 0.55f + 0.45f * (0.5f + 0.5f * sinf(
+                        (ch.local.x + ch.local.y) * tx.texture_scale + tw * tx.texture_speed));
+                } else if (tx.texture == 2) {
+                    float gx = sinf(ch.local.x * tx.texture_scale + tw * tx.texture_speed);
+                    float gy = sinf(ch.local.y * tx.texture_scale);
+                    tex = 0.5f + 0.5f * gx * gy;
+                } else if (tx.texture == 3) {
+                    tex = 0.6f + 0.4f * pt_noise(ch.local.x * tx.texture_scale + tw * tx.texture_speed,
+                                                 ch.local.y * tx.texture_scale);
+                }
                 const float sc[3] = {st.color.x, st.color.y, st.color.z};
+                float col[3];
                 for (int c = 0; c < 3; c++) {
                     float m = tx.trail_color[c];
-                    col[c] = (tx.color_lin[c] * sc[c] + st.color_add) *
+                    col[c] = (tx.color_lin[c] * ch.tint[c] * tex * sc[c] + st.color_add) *
                              (k == 0 ? 1.0f : m);
-                    ocol[c] = (tx.outline_lin[c] * sc[c] + st.color_add) *
-                              (k == 0 ? 1.0f : m);
+                }
+                if (k == 0 && tx.has_shadow) {
+                    Vec3 spos = pos + Vec3{tx.shadow_off.x * s, tx.shadow_off.y * s, 0};
+                    float saved_bias = f.depth_bias;
+                    f.depth_bias += 0.02f;  // keep the shadow behind the fill
+                    auto sxf = [&](const array<float, 3>& v) {
+                        Vec3 p{v[0] * sv.x, v[1] * sv.y, v[2] * sv.z};
+                        return spos + q.mul_vec3(block_xf(p));
+                    };
+                    for (size_t i = 0; i + 2 < ch.mesh.indices.size(); i += 3) {
+                        uint32_t i0 = ch.mesh.indices[i], i1 = ch.mesh.indices[i + 1],
+                                 i2 = ch.mesh.indices[i + 2];
+                        f.tri(cam, sxf(ch.mesh.verts[i0]), sxf(ch.mesh.verts[i1]),
+                              sxf(ch.mesh.verts[i2]), tx.shadow_col, alpha * tx.shadow_alpha, 0);
+                    }
+                    f.depth_bias = saved_bias;
                 }
                 for (size_t i = 0; i + 2 < ch.mesh.indices.size(); i += 3) {
                     uint32_t i0 = ch.mesh.indices[i], i1 = ch.mesh.indices[i + 1],
@@ -1972,16 +2528,27 @@ static void draw_texts(const World& world, Frame& f, const Cam& cam, float t, fl
                     f.tri(cam, xf(ch.mesh.verts[i0]), xf(ch.mesh.verts[i1]),
                           xf(ch.mesh.verts[i2]), col, alpha, 0);
                 }
-                if (tx.has_outline) {
-                    for (size_t i = 0; i + 2 < ch.hull.indices.size(); i += 3) {
-                        uint32_t i0 = ch.hull.indices[i], i1 = ch.hull.indices[i + 1],
-                                 i2 = ch.hull.indices[i + 2];
-                        f.tri(cam, xf(ch.hull.verts[i0]), xf(ch.hull.verts[i1]),
-                              xf(ch.hull.verts[i2]), ocol, alpha, 2);
+                // Widest layer first at prep time; paint narrow -> wide so the
+                // outermost rim survives.
+                for (size_t hi = ch.hulls.size(); hi-- > 0;) {
+                    const Mesh& hull = ch.hulls[hi];
+                    const auto& oc0 = tx.outline_cols[hi];
+                    float oc[3];
+                    for (int c = 0; c < 3; c++) {
+                        float m = tx.trail_color[c];
+                        oc[c] = (oc0[c] * sc[c] + st.color_add) * (k == 0 ? 1.0f : m);
+                    }
+                    for (size_t i = 0; i + 2 < hull.indices.size(); i += 3) {
+                        uint32_t i0 = hull.indices[i], i1 = hull.indices[i + 1],
+                                 i2 = hull.indices[i + 2];
+                        f.tri(cam, xf(hull.verts[i0]), xf(hull.verts[i1]),
+                              xf(hull.verts[i2]), oc, alpha, 2);
                     }
                 }
             }
         }
+        f.clear_clip();
+        f.depth_bias = 0;
     }
 }
 // ---------------------------------------------------------------------------
@@ -3365,6 +3932,118 @@ static void draw_speed_lines(Img& img, int w, int h, float t, float amount) {
     }
 }
 
+// Horizontal RGB split (channel separation). `px` is in display pixels at
+// 1080p; callers scale by min(w,h)/1080.
+static void fx_rgb_split(Img& img, int w, int h, float px) {
+    if (px < 0.25f || w < 2) return;
+    int off = (int)lrintf(px);
+    if (off < 1) return;
+    static Img tmp;
+    tmp.resize(img.size());
+    for (int y = 0; y < h; y++) {
+        const size_t row = (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            int xr = min(w - 1, x + off), xb = max(0, x - off);
+            tmp[row + x] = {img[row + xr][0], img[row + x][1], img[row + xb][2]};
+        }
+    }
+    img.swap(tmp);
+}
+
+// Row-band displacement glitch: deterministic per (band, frame) hash.
+static void fx_glitch(Img& img, int w, int h, float amt, float t) {
+    if (amt < 0.002f) return;
+    static Img tmp;
+    tmp = img;
+    uint32_t frame = (uint32_t)(t * 30.0f);
+    int band = 0;
+    for (int y = 0; y < h; y += 14 + (band * 7) % 23, band++) {
+        int bh = min(h - y, 14 + (band * 11) % 29);
+        uint32_t seed = (uint32_t)band * 0x9e3779b9u ^ frame * 0x85ebca6bu;
+        float r = fx_hash(seed);
+        if (r > amt * 0.9f) continue;
+        int shift = (int)((fx_hash(seed ^ 0x1234u) * 2 - 1) * amt * 0.12f * w);
+        if (shift == 0) continue;
+        for (int yy = y; yy < y + bh && yy < h; yy++) {
+            size_t row = (size_t)yy * w;
+            for (int x = 0; x < w; x++) {
+                int sx = x + shift;
+                if (sx < 0) sx += w;
+                if (sx >= w) sx -= w;
+                tmp[row + x] = img[row + sx];
+            }
+        }
+    }
+    img.swap(tmp);
+}
+
+// CRT scanlines + film grain, both screen-space and deterministic in t.
+static void fx_scan_grain(Img& img, int w, int h, float scan, float grain, float t) {
+    if (scan < 0.002f && grain < 0.002f) return;
+    uint32_t frame = (uint32_t)(t * 60.0f);
+    for (int y = 0; y < h; y++) {
+        float sl = 1.0f - scan * 0.35f * (0.5f + 0.5f * sinf((float)y * 1.7f + t * 6.0f));
+        size_t row = (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            auto& c = img[row + x];
+            float g = 0;
+            if (grain > 0.002f) {
+                float n = fx_hash((uint32_t)x * 0x9e3779b9u ^ (uint32_t)y * 0x85ebca6bu ^
+                                  frame * 0xc2b2ae35u);
+                g = (n - 0.5f) * grain * 0.22f;
+            }
+            c[0] = c[0] * sl + g;
+            c[1] = c[1] * sl + g;
+            c[2] = c[2] * sl + g;
+        }
+    }
+}
+
+// Radial zoom blur: average a few scaled samples around the frame centre.
+static void fx_zoom_blur(Img& img, int w, int h, float amt) {
+    if (amt < 0.002f || w <= 0 || h <= 0) return;
+    static Img tmp;
+    tmp = img;
+    float cx = w * 0.5f, cy = h * 0.5f;
+    float k = clamp(amt, 0.0f, 0.7f) * 0.09f;
+    const int N = 4;
+    for (int y = 0; y < h; y++) {
+        size_t row = (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            float r = img[row + x][0], g = img[row + x][1], b = img[row + x][2];
+            for (int s = 1; s <= N; s++) {
+                float sc = 1.0f + k * (float)s / N;
+                int sx = clamp((int)lrintf(cx + (x - cx) * sc), 0, w - 1);
+                int sy = clamp((int)lrintf(cy + (y - cy) * sc), 0, h - 1);
+                const auto& c = tmp[(size_t)sy * w + sx];
+                r += c[0]; g += c[1]; b += c[2];
+            }
+            const float inv = 1.0f / (N + 1);
+            img[row + x] = {r * inv, g * inv, b * inv};
+        }
+    }
+}
+
+// Temporal smear: blend the current display-referred frame with the previous
+// one. For stills this is a no-op on the first call (no history yet).
+static void fx_motion_blur(Img& img, int w, int h, float amt) {
+    if (amt < 0.002f || w <= 0 || h <= 0) return;
+    static Img prev;
+    static int pw = 0, ph = 0;
+    if (pw != w || ph != h || prev.size() != img.size()) {
+        prev = img;
+        pw = w;
+        ph = h;
+        return;
+    }
+    float k = clamp(amt, 0.0f, 0.85f);
+    for (size_t i = 0; i < img.size(); i++)
+        img[i] = {prev[i][0] * k + img[i][0] * (1 - k),
+                  prev[i][1] * k + img[i][1] * (1 - k),
+                  prev[i][2] * k + img[i][2] * (1 - k)};
+    prev = img;
+}
+
 // Full post chain, in place on f.color (safe: both paths consume the result
 // before the next frame re-renders it; the dome overwrites or the clear
 // resets every pixel). All intermediates persist across frames.
@@ -3373,8 +4052,10 @@ static void finish(Frame& f, const json& meta, float flash, float hit, float ene
     int w = f.w, h = f.h;
     if (meta.at("bloom").value("enabled", false)) {
         static Img bl;
-        bloom(f, meta.at("bloom").at("intensity").get<float>(),
-              meta.at("bloom").at("threshold").get<float>(), bl);
+        float bi = meta.at("bloom").at("intensity").get<float>();
+        float bp = meta.at("fx").value("bloom_pulse", 0.0f);
+        if (bp != 0) bi *= 1 + bp * energy;
+        bloom(f, bi, meta.at("bloom").at("threshold").get<float>(), bl);
 #pragma omp parallel for schedule(static)
         for (long i = 0; i < (long)f.color.size(); i++) {
             f.color[i][0] += bl[i][0];
@@ -3395,12 +4076,28 @@ static void finish(Frame& f, const json& meta, float flash, float hit, float ene
     if (meta.value("fx", json::object()).value("enabled", false)) {
         auto& fx = meta.at("fx");
         static Img graded;
+        float sat = fx.value("saturation", 1.0f) *
+                    (1 + fx.value("sat_pulse", 0.0f) * energy);
         grade_into(srgb, w, h, fx.value("chromatic", 0.0f), fx.value("vignette", 0.0f),
-                   fx.value("saturation", 1.0f), flash, graded);
+                   sat, flash, graded);
         packed_src = &graded;
     }
     {
         auto& fx = meta.at("fx");
+        float unit = (float)min(w, h);
+        float act = clamp(0.25f + 0.75f * hit, 0.0f, 1.0f);
+        if (fx.value("motion_blur", 0.0f) > 0)
+            fx_motion_blur(*packed_src, w, h, fx.value("motion_blur", 0.0f));
+        if (fx.value("zoom_blur", 0.0f) > 0)
+            fx_zoom_blur(*packed_src, w, h, fx.value("zoom_blur", 0.0f) * act);
+        if (fx.value("rgb_split", 0.0f) > 0)
+            fx_rgb_split(*packed_src, w, h,
+                         fx.value("rgb_split", 0.0f) * act * unit / 1080.0f);
+        if (fx.value("glitch", 0.0f) > 0)
+            fx_glitch(*packed_src, w, h,
+                      fx.value("glitch", 0.0f) * act * (0.5f + 0.5f * energy), t);
+        fx_scan_grain(*packed_src, w, h, fx.value("scanlines", 0.0f),
+                      fx.value("grain", 0.0f), t);
         float sl = fx.value("speed_lines", 0.0f);
         if (sl > 0) {
             float amt = sl * (0.25f + 0.75f * hit) * (0.45f + 0.55f * energy);
@@ -3423,14 +4120,6 @@ static void finish(Frame& f, const json& meta, float flash, float hit, float ene
         bytes[i * 3 + 1] = (uint8_t)(clamp(src[i][1], 0.0f, 1.0f) * 255 + 0.5f);
         bytes[i * 3 + 2] = (uint8_t)(clamp(src[i][2], 0.0f, 1.0f) * 255 + 0.5f);
     }
-}
-
-static float mat_outline_width(const json& spec) {
-    auto& mat = spec.at("material");
-    if (mat.value("type", "neon") != "neon") return 0;
-    auto it = mat.find("outline");
-    if (it == mat.end()) return 0;
-    return it->value("width", 0.02f);
 }
 // ---------------------------------------------------------------------------
 // gen: LRC → scene JSON (port of js/lrc.js + js/lrc2scene.mjs)
@@ -6901,14 +7590,29 @@ Engine* engine_create(const char* scene_json, const char* audio_env_json,
                         m["color"] = "#ffffff";
                         warn_once();
                     }
-                    if (m.contains("outline") && !m["outline"].is_object()) {
-                        m.erase("outline");  // malformed rim → treat as none
-                        warn_once();
-                    } else if (m.contains("outline") &&
-                               (!m["outline"].contains("color") ||
-                                !m["outline"]["color"].is_string())) {
-                        m.erase("outline");
-                        warn_once();
+                    if (m.contains("outline")) {
+                        if (m["outline"].is_object()) {
+                            if (!m["outline"].contains("color") ||
+                                !m["outline"]["color"].is_string()) {
+                                m.erase("outline");
+                                warn_once();
+                            }
+                        } else if (m["outline"].is_array()) {
+                            json keep = json::array();
+                            for (const auto& o : m["outline"])
+                                if (o.is_object() && o.contains("color") &&
+                                    o["color"].is_string())
+                                    keep.push_back(o);
+                            if (keep.empty()) {
+                                m.erase("outline");
+                                warn_once();
+                            } else {
+                                m["outline"] = keep;
+                            }
+                        } else {
+                            m.erase("outline");
+                            warn_once();
+                        }
                     }
                 }
             }
@@ -7010,136 +7714,7 @@ Engine* engine_create(const char* scene_json, const char* audio_env_json,
         // cues/outro/first-lyric are computed in prepare() — they need env-independent
         // info only, fine.
 
-        for (const auto& spec : e->scene.at("texts")) {
-            PreparedText tx;
-            tx.position = Vec3{spec.at("position")[0].get<float>(),
-                               spec.at("position")[1].get<float>(),
-                               spec.at("position")[2].get<float>()};
-            tx.size = spec.at("size").get<float>();
-            tx.alpha = spec.value("alpha", 1.0f);
-            tx.anims = &spec.at("animations");
-            tx.char_times = spec.contains("char_times") ? &spec.at("char_times") : nullptr;
-            {
-                // Fade anims define the block's visible span: first char becomes
-                // visible at ~min(start_at), all fade out by max(fade_out_at +
-                // fade_out). A ±5s margin absorbs char_times/stagger edges. If any
-                // fade lacks fade_out_at the block stays visible indefinitely, so
-                // the upper bound is left open. Conservative: worst case we
-                // evaluate a block whose chars are all transparent — never the
-                // reverse.
-                bool has_fade = false, all_bounded = true;
-                float lo = INFINITY, hi = -INFINITY;
-                for (const auto& a : spec.at("animations")) {
-                    if (a.value("type", "") != "fade") continue;
-                    has_fade = true;
-                    lo = min(lo, a.value("start_at", 0.0f));
-                    auto fo_it = a.find("fade_out_at");
-                    if (fo_it != a.end() && fo_it->is_number())
-                        hi = max(hi, fo_it->get<float>() + a.value("fade_out", 0.45f));
-                    else
-                        all_bounded = false;
-                }
-                if (has_fade) {
-                    tx.vis_from = lo - 5.0f;
-                    if (all_bounded) tx.vis_to = hi + 5.0f;
-                }
-            }
-            tx.neon = true;
-            auto& mat = spec.at("material");
-            hex_linear(mat.at("color").get<string>(), tx.color_lin);
-            tx.strength = mat.value("strength", 1.0f);
-            for (int k = 0; k < 3; k++) tx.color_lin[k] *= tx.strength;
-            tx.has_outline = mat.contains("outline");
-            if (tx.has_outline) {
-                hex_linear(mat.at("outline").at("color").get<string>(), tx.outline_lin);
-                tx.outline_strength = mat.at("outline").value("strength", 1.0f);
-                for (int k = 0; k < 3; k++) tx.outline_lin[k] *= tx.outline_strength;
-            }
-            // layout (port of src/text/layout.rs)
-            const string& text = spec.at("text").get<string>();
-            float cursor = 0, max_asc = -1e30f, min_desc = 1e30f;
-            struct Item {
-                uint32_t cp;
-                int glyph;
-                float advance_em, center_x;
-            };
-            vector<Item> items;
-            for (size_t i = 0; i < text.size();) {
-                size_t nx;
-                uint32_t cp = e->fe.codepoint(text, i, nx);
-                i = nx;
-                int glyph = e->fe.find_glyph(cp);
-                float adv, lsb;
-                e->fe.h_metrics(glyph, adv, lsb);
-                max_asc = max(max_asc, e->fe.ascender);
-                min_desc = min(min_desc, e->fe.descender);
-                items.push_back({cp, glyph, adv, cursor + adv * 0.5f});
-                cursor += adv;
-            }
-            float total_width = cursor;
-            float line_center_y = (max_asc + min_desc) * 0.5f;
-            float half = total_width * 0.5f;
-            // fit_width (port of export::build)
-            float size = tx.size;
-            if (spec.contains("fit_width")) {
-                float budget = spec.at("fit_width").get<float>();
-                float w = total_width * size;
-                if (w > budget && budget > 0 && w > 0) size *= budget / w;
-            }
-            tx.size = size;
-            tx.total_width_em = total_width;
-            float depth = spec.value("depth", 0.09f);
-            const json* cts = tx.char_times;
-            for (size_t gi = 0; gi < items.size(); gi++) {
-                auto& it = items[gi];
-                float cx_local = it.center_x - half;
-                float cy_local = -line_center_y;
-                bool empty = it.glyph == 0 || e->fe.glyph_empty(it.glyph);
-                PreparedChar ch;
-                ch.idx = gi;
-                ch.lands_at = 0;
-                for (const auto& a : spec.at("animations")) {
-                    if (a.value("type", "") == "fade") {
-                        float sa = a.value("start_at", 0.0f), stg = a.value("stagger", 0.04f);
-                        if (cts && gi < cts->size() && (*cts)[gi].is_number())
-                            ch.lands_at = (*cts)[gi].get<float>();
-                        else ch.lands_at = sa + (float)gi * stg;
-                    }
-                }
-                if (empty) {
-                    // no mesh, but the char still occupies the index stream
-                    tx.chars.push_back(move(ch));
-                    continue;
-                }
-                if (TRACE) {
-                    fprintf(stderr, "[trace] mesh glyph=%d\n", it.glyph);
-                    fflush(stderr);
-                }
-                float org_x = 0, org_y = 0;
-                if (!build_glyph_mesh(e->fe, it.glyph, depth, ch.mesh, org_x, org_y)) {
-                    tx.chars.push_back(move(ch));
-                    continue;
-                }
-                // base_position: position + R*((center - adv/2 + origin) * size)
-                Vec3 local{(cx_local - it.advance_em * 0.5f + org_x) * size,
-                           (cy_local + org_y) * size, 0};
-                ch.base_position = tx.position + local;
-                if (tx.has_outline) {
-                    float ow = mat_outline_width(spec);
-                    ch.hull = smooth_hull(ch.mesh, ow);
-                }
-                tx.chars.push_back(move(ch));
-            }
-            if (auto tr = spec.find("trail"); tr != spec.end() && tr->is_object()) {
-                tx.trail_count = tr->value("count", 0);
-                tx.trail_delay = max(tr->value("delay", 0.035f), 0.0f);
-                tx.trail_alpha = clamp(tr->value("alpha", 0.35f), 0.0f, 1.0f);
-                if (tr->contains("color") && (*tr)["color"].is_string())
-                    hex_linear((*tr)["color"].get<string>(), tx.trail_color);
-            }
-            tx.hw = clamp(tx.total_width_em * tx.size * 0.5f, 1.0f, 9.0f);
-            e->world.texts.push_back(move(tx));
-        }
+        prepare_texts(e->world, e->fe, e->scene);
         // sparks need hw — rebuild after texts
         {
             uint32_t r = 0;

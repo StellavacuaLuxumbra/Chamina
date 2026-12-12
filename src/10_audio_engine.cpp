@@ -476,14 +476,29 @@ Engine* engine_create(const char* scene_json, const char* audio_env_json,
                         m["color"] = "#ffffff";
                         warn_once();
                     }
-                    if (m.contains("outline") && !m["outline"].is_object()) {
-                        m.erase("outline");  // malformed rim → treat as none
-                        warn_once();
-                    } else if (m.contains("outline") &&
-                               (!m["outline"].contains("color") ||
-                                !m["outline"]["color"].is_string())) {
-                        m.erase("outline");
-                        warn_once();
+                    if (m.contains("outline")) {
+                        if (m["outline"].is_object()) {
+                            if (!m["outline"].contains("color") ||
+                                !m["outline"]["color"].is_string()) {
+                                m.erase("outline");
+                                warn_once();
+                            }
+                        } else if (m["outline"].is_array()) {
+                            json keep = json::array();
+                            for (const auto& o : m["outline"])
+                                if (o.is_object() && o.contains("color") &&
+                                    o["color"].is_string())
+                                    keep.push_back(o);
+                            if (keep.empty()) {
+                                m.erase("outline");
+                                warn_once();
+                            } else {
+                                m["outline"] = keep;
+                            }
+                        } else {
+                            m.erase("outline");
+                            warn_once();
+                        }
                     }
                 }
             }
@@ -585,136 +600,7 @@ Engine* engine_create(const char* scene_json, const char* audio_env_json,
         // cues/outro/first-lyric are computed in prepare() — they need env-independent
         // info only, fine.
 
-        for (const auto& spec : e->scene.at("texts")) {
-            PreparedText tx;
-            tx.position = Vec3{spec.at("position")[0].get<float>(),
-                               spec.at("position")[1].get<float>(),
-                               spec.at("position")[2].get<float>()};
-            tx.size = spec.at("size").get<float>();
-            tx.alpha = spec.value("alpha", 1.0f);
-            tx.anims = &spec.at("animations");
-            tx.char_times = spec.contains("char_times") ? &spec.at("char_times") : nullptr;
-            {
-                // Fade anims define the block's visible span: first char becomes
-                // visible at ~min(start_at), all fade out by max(fade_out_at +
-                // fade_out). A ±5s margin absorbs char_times/stagger edges. If any
-                // fade lacks fade_out_at the block stays visible indefinitely, so
-                // the upper bound is left open. Conservative: worst case we
-                // evaluate a block whose chars are all transparent — never the
-                // reverse.
-                bool has_fade = false, all_bounded = true;
-                float lo = INFINITY, hi = -INFINITY;
-                for (const auto& a : spec.at("animations")) {
-                    if (a.value("type", "") != "fade") continue;
-                    has_fade = true;
-                    lo = min(lo, a.value("start_at", 0.0f));
-                    auto fo_it = a.find("fade_out_at");
-                    if (fo_it != a.end() && fo_it->is_number())
-                        hi = max(hi, fo_it->get<float>() + a.value("fade_out", 0.45f));
-                    else
-                        all_bounded = false;
-                }
-                if (has_fade) {
-                    tx.vis_from = lo - 5.0f;
-                    if (all_bounded) tx.vis_to = hi + 5.0f;
-                }
-            }
-            tx.neon = true;
-            auto& mat = spec.at("material");
-            hex_linear(mat.at("color").get<string>(), tx.color_lin);
-            tx.strength = mat.value("strength", 1.0f);
-            for (int k = 0; k < 3; k++) tx.color_lin[k] *= tx.strength;
-            tx.has_outline = mat.contains("outline");
-            if (tx.has_outline) {
-                hex_linear(mat.at("outline").at("color").get<string>(), tx.outline_lin);
-                tx.outline_strength = mat.at("outline").value("strength", 1.0f);
-                for (int k = 0; k < 3; k++) tx.outline_lin[k] *= tx.outline_strength;
-            }
-            // layout (port of src/text/layout.rs)
-            const string& text = spec.at("text").get<string>();
-            float cursor = 0, max_asc = -1e30f, min_desc = 1e30f;
-            struct Item {
-                uint32_t cp;
-                int glyph;
-                float advance_em, center_x;
-            };
-            vector<Item> items;
-            for (size_t i = 0; i < text.size();) {
-                size_t nx;
-                uint32_t cp = e->fe.codepoint(text, i, nx);
-                i = nx;
-                int glyph = e->fe.find_glyph(cp);
-                float adv, lsb;
-                e->fe.h_metrics(glyph, adv, lsb);
-                max_asc = max(max_asc, e->fe.ascender);
-                min_desc = min(min_desc, e->fe.descender);
-                items.push_back({cp, glyph, adv, cursor + adv * 0.5f});
-                cursor += adv;
-            }
-            float total_width = cursor;
-            float line_center_y = (max_asc + min_desc) * 0.5f;
-            float half = total_width * 0.5f;
-            // fit_width (port of export::build)
-            float size = tx.size;
-            if (spec.contains("fit_width")) {
-                float budget = spec.at("fit_width").get<float>();
-                float w = total_width * size;
-                if (w > budget && budget > 0 && w > 0) size *= budget / w;
-            }
-            tx.size = size;
-            tx.total_width_em = total_width;
-            float depth = spec.value("depth", 0.09f);
-            const json* cts = tx.char_times;
-            for (size_t gi = 0; gi < items.size(); gi++) {
-                auto& it = items[gi];
-                float cx_local = it.center_x - half;
-                float cy_local = -line_center_y;
-                bool empty = it.glyph == 0 || e->fe.glyph_empty(it.glyph);
-                PreparedChar ch;
-                ch.idx = gi;
-                ch.lands_at = 0;
-                for (const auto& a : spec.at("animations")) {
-                    if (a.value("type", "") == "fade") {
-                        float sa = a.value("start_at", 0.0f), stg = a.value("stagger", 0.04f);
-                        if (cts && gi < cts->size() && (*cts)[gi].is_number())
-                            ch.lands_at = (*cts)[gi].get<float>();
-                        else ch.lands_at = sa + (float)gi * stg;
-                    }
-                }
-                if (empty) {
-                    // no mesh, but the char still occupies the index stream
-                    tx.chars.push_back(move(ch));
-                    continue;
-                }
-                if (TRACE) {
-                    fprintf(stderr, "[trace] mesh glyph=%d\n", it.glyph);
-                    fflush(stderr);
-                }
-                float org_x = 0, org_y = 0;
-                if (!build_glyph_mesh(e->fe, it.glyph, depth, ch.mesh, org_x, org_y)) {
-                    tx.chars.push_back(move(ch));
-                    continue;
-                }
-                // base_position: position + R*((center - adv/2 + origin) * size)
-                Vec3 local{(cx_local - it.advance_em * 0.5f + org_x) * size,
-                           (cy_local + org_y) * size, 0};
-                ch.base_position = tx.position + local;
-                if (tx.has_outline) {
-                    float ow = mat_outline_width(spec);
-                    ch.hull = smooth_hull(ch.mesh, ow);
-                }
-                tx.chars.push_back(move(ch));
-            }
-            if (auto tr = spec.find("trail"); tr != spec.end() && tr->is_object()) {
-                tx.trail_count = tr->value("count", 0);
-                tx.trail_delay = max(tr->value("delay", 0.035f), 0.0f);
-                tx.trail_alpha = clamp(tr->value("alpha", 0.35f), 0.0f, 1.0f);
-                if (tr->contains("color") && (*tr)["color"].is_string())
-                    hex_linear((*tr)["color"].get<string>(), tx.trail_color);
-            }
-            tx.hw = clamp(tx.total_width_em * tx.size * 0.5f, 1.0f, 9.0f);
-            e->world.texts.push_back(move(tx));
-        }
+        prepare_texts(e->world, e->fe, e->scene);
         // sparks need hw — rebuild after texts
         {
             uint32_t r = 0;

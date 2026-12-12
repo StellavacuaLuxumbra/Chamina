@@ -2,74 +2,8 @@
 // prepared scene
 // ---------------------------------------------------------------------------
 
-struct PreparedChar {
-    size_t idx;
-    Vec3 base_position;
-    Mesh mesh, hull;
-    float lands_at;
-};
-
-struct PreparedText {
-    vector<PreparedChar> chars;
-    // copied spec fields used per frame
-    Vec3 position;
-    float size, alpha;
-    bool neon;
-    float color_lin[3];
-    float strength;
-    bool has_outline;
-    float outline_lin[3];
-    float outline_strength;
-    const json* anims;
-    const json* char_times;
-    // Block-level visibility window from its fade anims (the only alpha
-    // source). Outside [vis_from, vis_to] every char's alpha is 0 — skip the
-    // whole block's eval_all. Defaults keep never-fading blocks always on.
-    float vis_from = -INFINITY, vis_to = INFINITY;
-    float total_width_em = 0;
-    float hw = 1;
-    // Trail/echo: redraw the same glyphs at earlier times with falling alpha.
-    int trail_count = 0;
-    float trail_delay = 0.035f, trail_alpha = 0.35f;
-    float trail_color[3] = {1, 1, 1};
-};
-
-struct Window {
-    float start, fade_in, end, fade_out;
-    float at(float t) const {
-        if (t < start || t > end) return 0;
-        float f = 1;
-        if (t < start + fade_in) f = (t - start) / fade_in;
-        float fo = end - fade_out;
-        if (t > fo) f = min(f, (end - t) / fade_out);
-        return clamp(f, 0.0f, 1.0f);
-    }
-};
-
-struct AudioEnv {
-    float fps = 60;
-    vector<vector<float>> data;
-    void sample(float t, float bands[64], float& bass, float& energy) const {
-        for (int i = 0; i < 64; i++) bands[i] = 0;
-        if (data.empty()) {
-            bass = energy = 0;
-            return;
-        }
-        long fi = lrintf(t * fps);
-        fi = clamp(fi, 0L, (long)data.size() - 1);
-        const auto& row = data[fi];
-        float sum = 0;
-        for (int i = 0; i < 64; i++) {
-            float v = row[min((int)row.size() - 1, (int)((int64_t)i * (int64_t)row.size() / 64))];
-            bands[i] = v;
-            sum += v;
-        }
-        bass = 0;
-        for (int i = 0; i < 8; i++) bass += bands[i];
-        bass /= 8;
-        energy = sum / 64;
-    }
-};
+// Prepared scene types (PreparedChar/PreparedText/Window/AudioEnv) live
+// in 02a_scene_types.cpp.
 
 static uint32_t mulberry(uint32_t& state) {
     state += 0x6D2B79F5u;
@@ -88,6 +22,22 @@ struct Frame {
     int w = 0, h = 0;
     vector<array<float, 3>> color;
     vector<float> depth;
+    // Optional fragment clip (screen pixels, inclusive). Only the text pass
+    // enables it; all other geometry keeps the default disabled state.
+    bool clip_on = false, clip_circle = false;
+    int clip_x0 = 0, clip_y0 = 0, clip_x1 = 0, clip_y1 = 0;
+    float clip_cx = 0, clip_cy = 0, clip_r = 0;
+    // Painter's-depth bias for explicit text z-order; reset after the pass.
+    float depth_bias = 0;
+    void set_clip_rect(int x0, int y0, int x1, int y1) {
+        clip_on = true; clip_circle = false;
+        clip_x0 = x0; clip_y0 = y0; clip_x1 = x1; clip_y1 = y1;
+    }
+    void set_clip_circle(float cx, float cy, float r) {
+        clip_on = true; clip_circle = true;
+        clip_cx = cx; clip_cy = cy; clip_r = r;
+    }
+    void clear_clip() { clip_on = false; }
 
     void clear() {
         fill(color.begin(), color.end(), array<float, 3>{0, 0, 0});
@@ -135,7 +85,15 @@ struct Frame {
                 float w1 = ((cx2 - x) * (ay - y) - (cy2 - y) * (ax - x)) * inv;
                 float w2 = 1 - w0 - w1;
                 if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-                float z = az * w0 + bz * w1 + cz * w2;
+                if (clip_on) {
+                    if (clip_circle) {
+                        float dx = x - clip_cx, dy = y - clip_cy;
+                        if (dx * dx + dy * dy > clip_r * clip_r) continue;
+                    } else if (px < clip_x0 || px > clip_x1 || py < clip_y0 || py > clip_y1) {
+                        continue;
+                    }
+                }
+                float z = az * w0 + bz * w1 + cz * w2 + depth_bias;
                 size_t i = (size_t)py * w + px;
                 if (z >= depth[i]) continue;
                 depth[i] = z;
@@ -578,6 +536,7 @@ struct World {
     // flash/punch envelope and the text-only hit-stop time warp.
     vector<pair<float, float>> events;
     float hitstop = 0;
+    vector<float> beats;  // detected onsets (seconds), sorted
     vector<RingSpec> rings;
     struct Bars {
         Vec3 center;
@@ -614,6 +573,45 @@ struct World {
         return t - acc;
     }
 
+    float beat_env(float t) const {
+        float best = 0;
+        for (float b : beats) {
+            float u = (t - b) / 0.18f;
+            if (u >= 0 && u <= 1) best = max(best, (1 - u) * (1 - u));
+            if (b > t) break;
+        }
+        return best;
+    }
+
+    // Onset detector on the precomputed spectrum: positive bass/energy flux
+    // against an adaptive running mean, with a 160 ms refractory window.
+    void detect_beats() {
+        if (env.data.empty()) return;
+        float dt = 1.0f / max(env.fps, 1.0f);
+        float prev_b = 0, prev_e = 0, avg = 0.02f, last = -10;
+        for (size_t i = 0; i < env.data.size(); i++) {
+            const auto& row = env.data[i];
+            if (row.empty()) continue;
+            int n = (int)min<size_t>(64, row.size());
+            int nb = min(8, n);
+            float b = 0, e = 0;
+            for (int j = 0; j < n; j++) e += row[j];
+            for (int j = 0; j < nb; j++) b += row[j];
+            e /= n;
+            b /= max(nb, 1);
+            float flux = max(0.0f, b - prev_b) * 0.75f + max(0.0f, e - prev_e) * 0.25f;
+            avg = avg * 0.97f + flux * 0.03f;
+            float t = (float)i * dt;
+            if (flux > avg * 1.9f + 0.012f && t - last > 0.16f) {
+                beats.push_back(t);
+                last = t;
+            }
+            prev_b = b;
+            prev_e = e;
+        }
+        sort(beats.begin(), beats.end());
+    }
+
     void prepare(const json& env_json) {
         if (env_json.is_object()) {
             env.fps = env_json.value("fps", 60.0f);
@@ -622,6 +620,10 @@ struct World {
             has_env = true;
         }
         float dur = duration();
+        detect_beats();
+        if (TRACE && !beats.empty())
+            fprintf(stderr, "[dbg] beats=%zu first=%.2f last=%.2f\n", beats.size(),
+                    beats.front(), beats.back());
         hitstop = meta.value("fx", json::object()).value("hitstop", 0.0f);
         if (auto ev = scene.find("events"); ev != scene.end() && ev->is_array()) {
             for (const auto& e : *ev) {
@@ -671,6 +673,10 @@ struct World {
             }
         if (!isfinite(first_lyric)) first_lyric = min(dur * 0.1f, 16.5f);
         intro = {2.0f, 1.6f, max(first_lyric - 0.7f, 6.0f), 1.3f};
+        // Beat onsets feed the impact envelope only after intro/outro windows
+        // are fixed, so enabling beats never moves the authored sections.
+        if (meta.value("fx", json::object()).value("beats", false))
+            for (float b : beats) cues.push_back(b);
 
         RingSpec outro_ring{Vec3{0, 0.8f, -1.2f}, 4.0f, 5.6f, 0, 0.045f, 0.06f, 0.9f, 2.2f, 0.95f, outro, {}, {}, {}};
         RingSpec intro_ring{Vec3{0, 0.55f, -1.9f}, 2.9f, 4.3f, -0.15f, 0.03f, 0.05f, 0.7f, 1.7f, 0.8f, intro, {}, {}, {}};

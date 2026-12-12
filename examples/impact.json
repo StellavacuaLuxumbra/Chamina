@@ -66,7 +66,12 @@
     "hit_duration": 0.5,
     "chromatic": 0.0016,
     "vignette": 0.12,
-    "saturation": 1.12
+    "saturation": 1.12,
+    "rgb_split": 6,
+    "glitch": 0.35,
+    "scanlines": 0.1,
+    "grain": 0.1,
+    "motion_blur": 0.2
   },
   "events": [
     { "at": 0.9, "strength": 1.0 },
@@ -159,6 +164,15 @@
         "outline": { "color": "#ffffff", "width": 0.01, "strength": 0.8 }
       },
       "animations": [
+        {
+          "type": "wipe",
+          "start_at": 3.6,
+          "duration": 0.8,
+          "from": 0,
+          "to": 1,
+          "direction": "right",
+          "soft": 0.05
+        },
         {
           "type": "slide",
           "start_at": 3.6,

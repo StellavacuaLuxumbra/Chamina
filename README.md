@@ -18,18 +18,64 @@
 | 模块 | 内容 |
 |---|---|
 | 字体引擎 | stb_truetype 轮廓 → 二次曲线展开 → even-odd 孔洞分组 → earcut → 挤出（盖面/侧壁/法线）→ 描边 |
-| 排版 | hmtx 步进、光学行居中、fit-width 自动缩放、字级时间戳 |
-| 动画 | fall / fade / slide / pop / jitter / wave / spin，逐字符 stagger |
-| 相机 | orbit + movement（dolly/crane）+ shake + cue punch + 逐词 stops 轨道（yaw/roll 为偏移量） |
+| 排版 | hmtx 步进、光学行居中、fit-width 自动缩放、锚点/旋转/缩放/倾斜/z 序、逐字配色/渐变、字距动画、竖排、弧形路径 |
+| 动画 | fall / fade / slide / pop / jitter / wave / spin + impact / slam / wipe / spacing / block_rotate / block_scale；逐字符 stagger、trail 残影、hit-stop |
+| 材质 | neon 填充、多层描边、近似字重（weight）、阴影、程序纹理（条纹/网格/噪点）、渐变/逐字配色 |
+| 相机 | orbit + movement（dolly/crane）+ shake + cue punch + 横向 kick + 逐词 stops 轨道（yaw/roll 为偏移量） |
 | 背景 | 时间线关键帧交叉淡化（top/bottom/accent 三色板）+ skydome（fbm 星云 / 星点 / 地平线 / 漂移） |
 | 光栅 | 三角形深度 + alpha、加性圆点精灵、roll 烘进视基 |
 | 可视化 | 彩虹频谱环 ×2、3D 频谱条、落词火花、甩镜风线（需要音频包络） |
-| 后处理 | bloom（UnrealBloom 同构）→ DOF → ACES + sRGB → grade（色差/暗角/饱和/闪白） |
+| 后处理 | bloom（UnrealBloom 同构）→ DOF → ACES + sRGB → grade（色差/暗角/饱和/闪白）→ RGB 分离 / 块状 glitch / 扫描线 / 颗粒 / 运动模糊 / 缩放模糊 / 速度线 |
+| 音频驱动 | beat onset 检测、频段→缩放/位移/旋转/发光/字距、bloom 与饱和度侧链 |
 | 管道 | ffmpeg rawvideo rgb24 → libx264；静帧走 stb_image_write（不需要 ffmpeg） |
 | 抗锯齿 | FXAA（three.js FXAAShader 同款移植，场景 `fxaa:true` 开启，模板默认开）+ 可选 2× SSAA（场景 `ssaa:2` / CLI `--ssaa 2`，整链超采样后 2×2 box 降采样） |
 | gen | LRC 解析 + 两种布局（单行 / field 蛇形世界位），与 node 版输出字节级一致 |
 | audio | ffmpeg 解码 + radix-2 FFT → 频谱包络 JSON，与 node 版字节级一致 |
 | SIMD | AVX2 运行时分发（tonemap / grade / skydome / 云场 / atan2f 多项式）；`CHAMINA_NO_SIMD=1` 强制标量 |
+
+## 现代文字 PV 扩展
+
+除原有逐字入场外，场景 JSON 现在可以描述“版式表演”：
+
+```json
+"events": [{ "at": 2.4, "strength": 0.9 }],
+"fx": {
+  "beats": true, "hitstop": 0.06, "kick": 0.3, "speed_lines": 0.8,
+  "rgb_split": 5, "glitch": 0.3, "scanlines": 0.1, "grain": 0.1,
+  "motion_blur": 0.2, "zoom_blur": 0.4, "bloom_pulse": 0.3
+},
+"texts": [{
+  "text": "力量", "anchor": "left", "rotation": [0, 0, -7], "z": 2,
+  "trail": { "count": 3, "delay": 0.04, "alpha": 0.35 },
+  "material": {
+    "color": "#ff3b6b",
+    "gradient": { "from": "#ff3b6b", "to": "#ffd166" },
+    "outline": [{ "color": "#ffffff", "width": 0.03 },
+                { "color": "#ff9ec4", "width": 0.02 }],
+    "shadow": { "color": "#000000", "alpha": 0.6, "offset": [0.06, -0.06] },
+    "texture": "stripes", "weight": 0.01
+  },
+  "audio": { "band": "bass", "scale": 0.2, "glow": 0.3, "beat": 0.15 },
+  "animations": [
+    { "type": "impact", "start_at": 0.8, "direction": [0, -1, 0],
+      "distance": 1.2, "overshoot": 1.2, "squash": 0.2, "flash": 0.6 },
+    { "type": "block_rotate", "start_at": 0.8, "duration": 1,
+      "from": -14, "to": -7 },
+    { "type": "wipe", "start_at": 2.4, "duration": 0.8, "from": 0, "to": 1 }
+  ]
+}]
+```
+
+- 版式：`anchor`（left/right/top/bottom/center）、`rotation`、`scale`、`skew`、`z`、`letter_spacing`；
+- 动画：`impact` / `slam`（力量感）、`wipe`（擦除）、`spacing`（字距）、`block_rotate` / `block_scale`（整块变换）；
+- 材质：`gradient`、`char_colors[]`、多层 `outline`、`shadow`、`texture`（stripes/grid/noise）、`weight`（描边近似加粗）；
+- 布局：`layout: "vertical"`（竖排）或 `"layout": "arc"` + `arc: {radius,start,sweep}`（弧形路径）；
+- 音频：`audio.band`（0–63，或 `"bass"`）驱动 `scale/x/y/rot/glow/spacing/beat`；`fx.beats` 用 onset 检测驱动闪白/推拉；
+- `weight` 通过同色描边近似字重，不读取可变字体轴。
+
+可直接对照 `examples/impact.json`（力量感）、`examples/layout.json`（版式/遮罩）、
+`examples/type_lab.json`（多层描边/阴影/纹理/竖排/弧形）与
+`examples/audio_demo.json`（节拍/频段驱动）。
 
 ## 构建
 

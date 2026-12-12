@@ -28,6 +28,7 @@ struct Part {
 static const Part kParts[] = {
     {"src/00_api.h"},
     {"src/01_core.cpp"},
+    {"src/02a_scene_types.cpp"},
     {"src/02_draw.cpp"},
     {"src/02b_text_draw.cpp"},
     {"src/03_post.cpp"},

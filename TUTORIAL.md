@@ -223,6 +223,27 @@ frequency/phase`）、`wave`（波浪，键 `amplitude/frequency/spacing`）、
 `spin`（绕轴旋转，键 `ax/ay/az/speed`）。入场类动画都吃
 `start_at / stagger`（逐字符时间戳）。
 
+现代 PV 扩展还支持：`impact` / `slam`（力量感入场，键
+`direction/distance/scale_from/overshoot/squash/spin/flash/duration`）、
+`wipe`（逐字擦除，键 `from/to/direction/soft`）、`spacing`（字距，
+键 `from/to`）、`block_rotate` / `block_scale`（整块旋转/缩放，键
+`from/to/axis/speed`）。
+
+文字块还可使用：
+
+- `anchor`（`left/right/top/bottom/center` 或 `[x,y]`，-1..1）、
+  `rotation:[x,y,z]`（度）、`scale`（数字或 `[x,y,z]`）、`skew:[x,y]`（度）、
+  `z`（绘制顺序，越大越靠上）、`letter_spacing`（比例）；
+- `trail:{count,delay,alpha,color}`：残影/拖尾；
+- `material.gradient:{from,to}` 或 `material.char_colors:[...]`：逐字配色；
+- `material.outline` 可以是对象或数组（多层描边）；`material.weight`
+  用同色描边近似加粗；`material.shadow:{color,alpha,offset}`；
+- `material.texture: "stripes"|"grid"|"noise"` + `texture_scale/texture_speed`；
+- `layout: "vertical"`（竖排）或 `layout: "arc"` +
+  `arc:{radius,start,sweep}`（弧形路径，角度为度）；
+- `audio:{band,scale,x,y,rot,glow,spacing,beat}`：频段驱动（`band` 为
+  0–63 或 `"bass"`）。
+
 ### 5.3 背景时间线 `backgrounds[]`
 
 按 `at`（秒）升序，相邻关键帧以 `fade` 秒交叉淡化：
@@ -266,7 +287,11 @@ frequency/phase`）、`wave`（波浪，键 `amplitude/frequency/spacing`）、
 ```json
 "fx": { "enabled": true, "chromatic": 0.0014, "vignette": 0.5,
         "saturation": 1.1, "flash": 0.18, "punch": 0.3,
-        "hit_duration": 0.35 },
+        "hit_duration": 0.35, "hitstop": 0.06, "kick": 0.3,
+        "kick_dir": [1, 0, 0], "speed_lines": 0.8,
+        "rgb_split": 5, "glitch": 0.3, "scanlines": 0.1, "grain": 0.1,
+        "motion_blur": 0.2, "zoom_blur": 0.4, "bloom_pulse": 0.3,
+        "sat_pulse": 0.1, "beats": true },
 "bloom": { "enabled": true, "intensity": 0.3, "threshold": 1.0,
            "scale": 1.2, "high_quality": true },
 "dof":   { "enabled": true, "focal_distance": 14, "focal_radius": 1,
@@ -274,6 +299,12 @@ frequency/phase`）、`wave`（波浪，键 `amplitude/frequency/spacing`）、
 ```
 
 - `vignette` 0–1；`chromatic` 建议 ≤0.003；`flash/punch` 是节拍闪白/推拉；
+- `hitstop` 让文字在 `events` 重拍处定格；`kick` 是横向镜头踢，
+  `speed_lines` 是径向速度线；
+- `rgb_split`（像素）/`glitch`/`scanlines`/`grain`/`motion_blur`/`zoom_blur`
+  是 P3 故障与冲击后期；
+- `beats: true` 用音频包络做 onset 检测并驱动闪白/推拉；`bloom_pulse` /
+  `sat_pulse` 让 bloom 与饱和度随能量呼吸；
 - `bloom.intensity` 0–1（0.05–0.5 常用）；`threshold` 越高越只亮高光；
 - `dof` 关掉最省时间；开着时 `focal_distance` 对准文字所在深度。
 

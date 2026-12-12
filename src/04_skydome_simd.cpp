@@ -517,6 +517,118 @@ static void draw_speed_lines(Img& img, int w, int h, float t, float amount) {
     }
 }
 
+// Horizontal RGB split (channel separation). `px` is in display pixels at
+// 1080p; callers scale by min(w,h)/1080.
+static void fx_rgb_split(Img& img, int w, int h, float px) {
+    if (px < 0.25f || w < 2) return;
+    int off = (int)lrintf(px);
+    if (off < 1) return;
+    static Img tmp;
+    tmp.resize(img.size());
+    for (int y = 0; y < h; y++) {
+        const size_t row = (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            int xr = min(w - 1, x + off), xb = max(0, x - off);
+            tmp[row + x] = {img[row + xr][0], img[row + x][1], img[row + xb][2]};
+        }
+    }
+    img.swap(tmp);
+}
+
+// Row-band displacement glitch: deterministic per (band, frame) hash.
+static void fx_glitch(Img& img, int w, int h, float amt, float t) {
+    if (amt < 0.002f) return;
+    static Img tmp;
+    tmp = img;
+    uint32_t frame = (uint32_t)(t * 30.0f);
+    int band = 0;
+    for (int y = 0; y < h; y += 14 + (band * 7) % 23, band++) {
+        int bh = min(h - y, 14 + (band * 11) % 29);
+        uint32_t seed = (uint32_t)band * 0x9e3779b9u ^ frame * 0x85ebca6bu;
+        float r = fx_hash(seed);
+        if (r > amt * 0.9f) continue;
+        int shift = (int)((fx_hash(seed ^ 0x1234u) * 2 - 1) * amt * 0.12f * w);
+        if (shift == 0) continue;
+        for (int yy = y; yy < y + bh && yy < h; yy++) {
+            size_t row = (size_t)yy * w;
+            for (int x = 0; x < w; x++) {
+                int sx = x + shift;
+                if (sx < 0) sx += w;
+                if (sx >= w) sx -= w;
+                tmp[row + x] = img[row + sx];
+            }
+        }
+    }
+    img.swap(tmp);
+}
+
+// CRT scanlines + film grain, both screen-space and deterministic in t.
+static void fx_scan_grain(Img& img, int w, int h, float scan, float grain, float t) {
+    if (scan < 0.002f && grain < 0.002f) return;
+    uint32_t frame = (uint32_t)(t * 60.0f);
+    for (int y = 0; y < h; y++) {
+        float sl = 1.0f - scan * 0.35f * (0.5f + 0.5f * sinf((float)y * 1.7f + t * 6.0f));
+        size_t row = (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            auto& c = img[row + x];
+            float g = 0;
+            if (grain > 0.002f) {
+                float n = fx_hash((uint32_t)x * 0x9e3779b9u ^ (uint32_t)y * 0x85ebca6bu ^
+                                  frame * 0xc2b2ae35u);
+                g = (n - 0.5f) * grain * 0.22f;
+            }
+            c[0] = c[0] * sl + g;
+            c[1] = c[1] * sl + g;
+            c[2] = c[2] * sl + g;
+        }
+    }
+}
+
+// Radial zoom blur: average a few scaled samples around the frame centre.
+static void fx_zoom_blur(Img& img, int w, int h, float amt) {
+    if (amt < 0.002f || w <= 0 || h <= 0) return;
+    static Img tmp;
+    tmp = img;
+    float cx = w * 0.5f, cy = h * 0.5f;
+    float k = clamp(amt, 0.0f, 0.7f) * 0.09f;
+    const int N = 4;
+    for (int y = 0; y < h; y++) {
+        size_t row = (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            float r = img[row + x][0], g = img[row + x][1], b = img[row + x][2];
+            for (int s = 1; s <= N; s++) {
+                float sc = 1.0f + k * (float)s / N;
+                int sx = clamp((int)lrintf(cx + (x - cx) * sc), 0, w - 1);
+                int sy = clamp((int)lrintf(cy + (y - cy) * sc), 0, h - 1);
+                const auto& c = tmp[(size_t)sy * w + sx];
+                r += c[0]; g += c[1]; b += c[2];
+            }
+            const float inv = 1.0f / (N + 1);
+            img[row + x] = {r * inv, g * inv, b * inv};
+        }
+    }
+}
+
+// Temporal smear: blend the current display-referred frame with the previous
+// one. For stills this is a no-op on the first call (no history yet).
+static void fx_motion_blur(Img& img, int w, int h, float amt) {
+    if (amt < 0.002f || w <= 0 || h <= 0) return;
+    static Img prev;
+    static int pw = 0, ph = 0;
+    if (pw != w || ph != h || prev.size() != img.size()) {
+        prev = img;
+        pw = w;
+        ph = h;
+        return;
+    }
+    float k = clamp(amt, 0.0f, 0.85f);
+    for (size_t i = 0; i < img.size(); i++)
+        img[i] = {prev[i][0] * k + img[i][0] * (1 - k),
+                  prev[i][1] * k + img[i][1] * (1 - k),
+                  prev[i][2] * k + img[i][2] * (1 - k)};
+    prev = img;
+}
+
 // Full post chain, in place on f.color (safe: both paths consume the result
 // before the next frame re-renders it; the dome overwrites or the clear
 // resets every pixel). All intermediates persist across frames.
@@ -525,8 +637,10 @@ static void finish(Frame& f, const json& meta, float flash, float hit, float ene
     int w = f.w, h = f.h;
     if (meta.at("bloom").value("enabled", false)) {
         static Img bl;
-        bloom(f, meta.at("bloom").at("intensity").get<float>(),
-              meta.at("bloom").at("threshold").get<float>(), bl);
+        float bi = meta.at("bloom").at("intensity").get<float>();
+        float bp = meta.at("fx").value("bloom_pulse", 0.0f);
+        if (bp != 0) bi *= 1 + bp * energy;
+        bloom(f, bi, meta.at("bloom").at("threshold").get<float>(), bl);
 #pragma omp parallel for schedule(static)
         for (long i = 0; i < (long)f.color.size(); i++) {
             f.color[i][0] += bl[i][0];
@@ -547,12 +661,28 @@ static void finish(Frame& f, const json& meta, float flash, float hit, float ene
     if (meta.value("fx", json::object()).value("enabled", false)) {
         auto& fx = meta.at("fx");
         static Img graded;
+        float sat = fx.value("saturation", 1.0f) *
+                    (1 + fx.value("sat_pulse", 0.0f) * energy);
         grade_into(srgb, w, h, fx.value("chromatic", 0.0f), fx.value("vignette", 0.0f),
-                   fx.value("saturation", 1.0f), flash, graded);
+                   sat, flash, graded);
         packed_src = &graded;
     }
     {
         auto& fx = meta.at("fx");
+        float unit = (float)min(w, h);
+        float act = clamp(0.25f + 0.75f * hit, 0.0f, 1.0f);
+        if (fx.value("motion_blur", 0.0f) > 0)
+            fx_motion_blur(*packed_src, w, h, fx.value("motion_blur", 0.0f));
+        if (fx.value("zoom_blur", 0.0f) > 0)
+            fx_zoom_blur(*packed_src, w, h, fx.value("zoom_blur", 0.0f) * act);
+        if (fx.value("rgb_split", 0.0f) > 0)
+            fx_rgb_split(*packed_src, w, h,
+                         fx.value("rgb_split", 0.0f) * act * unit / 1080.0f);
+        if (fx.value("glitch", 0.0f) > 0)
+            fx_glitch(*packed_src, w, h,
+                      fx.value("glitch", 0.0f) * act * (0.5f + 0.5f * energy), t);
+        fx_scan_grain(*packed_src, w, h, fx.value("scanlines", 0.0f),
+                      fx.value("grain", 0.0f), t);
         float sl = fx.value("speed_lines", 0.0f);
         if (sl > 0) {
             float amt = sl * (0.25f + 0.75f * hit) * (0.45f + 0.55f * energy);
@@ -577,10 +707,3 @@ static void finish(Frame& f, const json& meta, float flash, float hit, float ene
     }
 }
 
-static float mat_outline_width(const json& spec) {
-    auto& mat = spec.at("material");
-    if (mat.value("type", "neon") != "neon") return 0;
-    auto it = mat.find("outline");
-    if (it == mat.end()) return 0;
-    return it->value("width", 0.02f);
-}

@@ -146,6 +146,14 @@ struct AnimState {
     // Emissive tint: colour * color, then + color_add (impact flash).
     Vec3 color{1, 1, 1};
     float color_add = 0;
+    // Block-level transforms: letter-spacing scale (around the block centre),
+    // uniform block scale, and a rotation of the whole block.
+    float spacing = 1, block_scale = 1;
+    Quat block_rotation = Quat::identity();
+    // Directional per-glyph reveal (wipe transition).
+    bool wipe_set = false;
+    float wipe = 1, wipe_soft = 0.08f;
+    int wipe_axis = 0;  // 0 = x, 1 = y
 };
 
 static float num_or(const json& j, const char* key, float d) {
@@ -266,6 +274,49 @@ static AnimState eval_anim(const json& a, float t, size_t idx, float size,
         float fade = num_or(a, "fade_in", 0.08f);
         if (fade > 1e-6f && u < fade) st.alpha = clamp(u / fade, 0.0f, 1.0f);
         st.color_add += num_or(a, "flash", slam ? 0.5f : 0.35f) * hump;
+    } else if (type == "spacing") {
+        // Letter-spacing multiplier around the block centre. 1 = authored
+        // spacing, values > 1 spread the line, < 1 compress it.
+        float at = num_or(a, "start_at", 0);
+        float dur = num_or(a, "duration", 0.0f);
+        float u = dur > 1e-6f ? clamp((t - at) / dur, 0.0f, 1.0f) : (t >= at ? 1.0f : 0.0f);
+        float from = num_or(a, "from", 1.0f), to = num_or(a, "to", num_or(a, "value", 1.0f));
+        st.spacing = from + (to - from) * ease_apply(a.value("ease", "smooth"), u);
+    } else if (type == "block_rotate") {
+        float at = num_or(a, "start_at", 0);
+        float angle;
+        if (a.contains("speed")) {
+            angle = num_or(a, "speed", 0) * (t - at);
+        } else {
+            float dur = num_or(a, "duration", 0.0f);
+            float u = dur > 1e-6f ? clamp((t - at) / dur, 0.0f, 1.0f)
+                                  : (t >= at ? 1.0f : 0.0f);
+            float from = num_or(a, "from", 0), to = num_or(a, "to", 0);
+            angle = from + (to - from) * ease_apply(a.value("ease", "smooth"), u);
+        }
+        Vec3 axis{0, 0, 1};
+        if (auto ax = a.find("axis"); ax != a.end() && ax->is_array() && ax->size() >= 2)
+            axis = Vec3{(*ax)[0].get<float>(), (*ax)[1].get<float>(),
+                        ax->size() > 2 ? (*ax)[2].get<float>() : 0.0f};
+        st.block_rotation = Quat::axis_angle(axis, angle * 0.0174533f);
+    } else if (type == "block_scale") {
+        float at = num_or(a, "start_at", 0);
+        float dur = num_or(a, "duration", 0.0f);
+        float u = dur > 1e-6f ? clamp((t - at) / dur, 0.0f, 1.0f) : (t >= at ? 1.0f : 0.0f);
+        float from = num_or(a, "from", 1.0f), to = num_or(a, "to", num_or(a, "value", 1.0f));
+        st.block_scale = from + (to - from) * ease_apply(a.value("ease", "smooth"), u);
+    } else if (type == "wipe") {
+        float at = num_or(a, "start_at", 0);
+        float dur = num_or(a, "duration", 0.6f);
+        float u = dur > 1e-6f ? clamp((t - at) / dur, 0.0f, 1.0f) : (t >= at ? 1.0f : 0.0f);
+        float from = num_or(a, "from", 0.0f), to = num_or(a, "to", 1.0f);
+        st.wipe_set = true;
+        st.wipe = from + (to - from) * ease_apply(a.value("ease", "ease_in_out_cubic"), u);
+        st.wipe_soft = max(num_or(a, "soft", 0.08f), 1e-4f);
+        string dir = a.value("direction", "right");
+        if (dir == "up" || dir == "down") st.wipe_axis = 1;
+        if (auto ax = a.find("axis"); ax != a.end() && ax->is_array() && !ax->empty())
+            st.wipe_axis = fabsf((*ax)[0].get<float>()) < 0.5f ? 1 : 0;
     } else if (type == "wave") {
         float at = num_or(a, "start_at", 0);
         if (t >= at) {
@@ -296,6 +347,15 @@ static AnimState eval_all(const json& anims, float t, size_t idx, float size,
         out.color = Vec3{out.color.x * st.color.x, out.color.y * st.color.y,
                          out.color.z * st.color.z};
         out.color_add += st.color_add;
+        out.spacing *= st.spacing;
+        out.block_scale *= st.block_scale;
+        out.block_rotation = out.block_rotation * st.block_rotation;
+        if (st.wipe_set) {
+            out.wipe_set = true;
+            out.wipe = min(out.wipe, st.wipe);
+            out.wipe_soft = st.wipe_soft;
+            out.wipe_axis = st.wipe_axis;
+        }
     }
     return out;
 }
